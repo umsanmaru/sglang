@@ -343,6 +343,12 @@ class PrefillStreamer:
                            "keeping in-place UVA prefill", self.slot_bytes * self.slots / 1e6)
             return False
         self._copy_stream = torch.cuda.Stream(device=self.device)
+        # The ring comes from the caching allocator on the current stream: it may reuse blocks
+        # just freed by still-running kernels of that stream. The copy stream writes the ring,
+        # so it must start behind them (found by the GPU parity test: a ring allocated right
+        # after another forward got its first staged job overwritten by that forward's output).
+        self._copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        self._buf.record_stream(self._copy_stream)
         self._ready = [torch.cuda.Event() for _ in range(self.slots)]
         self._release = [torch.cuda.Event() for _ in range(self.slots)]
         logger.info("[prism] prefill stream: staging ring %.0f MB allocated (%d slots)",
