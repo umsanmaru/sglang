@@ -343,6 +343,7 @@ class PrismMoEMethod(FusedMoEMethodBase):
             ctrl_state = runtime.thr_ctrl.register_layer(self.layer_id, prepared.thr, device)
             prepared.thr = ctrl_state.host_tables()
             keep_counter = ctrl_state.cpu_ctr
+        runtime.turn_replan(device)
         ep = runtime.plan.expert(self.layer_id, 0)
         if any(ep.proj(p).has_tier(Tier.COLD) for p in Proj):
             runtime.cold().load_layer(self.layer_id, prepared.cold, prepared.thr,

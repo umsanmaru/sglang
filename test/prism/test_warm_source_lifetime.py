@@ -29,6 +29,7 @@ def test_warm_source_released_after_tier_construction(monkeypatch, build_fails):
     executor._layer_warm_kt = {}
     executor._mask_stats = None
     executor._route_stats = None
+    executor._replan = None
     executor._thr_ctrl = None
 
     def build(*args, warm_kt, warm_kt_calib, **kwargs):
