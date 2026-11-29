@@ -140,7 +140,18 @@ class PrismRuntime:
                 mask_stats = MaskStats(self.plan, self.calib, self._bindings.config().mask_stats_path,
                                        every=self._bindings.config().mask_stats_every,
                                        nan_probe=self._bindings.config().mask_stats_nan_probe,
-                                       thr_ctrl=self.thr_ctrl)
+                                       thr_ctrl=self.thr_ctrl,
+                                       surv_path=self._bindings.config().mask_stats_surv_path)
+            route_stats = None
+            if self._bindings.config().route_stats_path:
+                from sglang.srt.layers.moe.prism.route_stats import RouteRecorder
+
+                d = self.plan.dims
+                route_stats = RouteRecorder(
+                    d.num_layers, d.num_experts, d.top_k, device,
+                    self._bindings.config().route_stats_path,
+                    trace_tokens=self._bindings.config().route_stats_trace,
+                    max_rows=max(self.max_tokens, 1) * d.top_k)
             self._executor = PrismExecutor(
                 self.plan, self._resources,
                 self.cold() if (self.has_cold or
@@ -160,6 +171,7 @@ class PrismRuntime:
                 cold_split=self._bindings.config().cold_split,
                 mask_stats=mask_stats,
                 thr_ctrl=self.thr_ctrl,
+                route_stats=route_stats,
             )
         return self._executor
 

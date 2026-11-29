@@ -82,7 +82,7 @@ class MaskStats:
     """decode 마스크의 실현 keep 누적기. executor가 층 등록·관측을 호출한다."""
 
     def __init__(self, plan: Plan, calib, out_path: str, *, every: int = 16,
-                 nan_probe: bool = False, thr_ctrl=None):
+                 nan_probe: bool = False, thr_ctrl=None, surv_path: Optional[str] = None):
         if plan.sparsity is None or calib is None:
             raise ValueError("mask_stats requires a sparse plan with calib tables")
         self.plan, self.calib = plan, calib
@@ -99,6 +99,20 @@ class MaskStats:
         self.s_sum = torch.zeros(L, 3, dtype=torch.float64)
         self.slots = torch.zeros(L, dtype=torch.int64)
         self.tokens = 0
+        # Optional per-(layer, expert, pair) survival counters in the planner's SURV format
+        # (profiler/scripts/surv_to_sparsity.py: g/u [L, E, H/2], d [L, E, I/2], route [L, E]).
+        # They re-fit the hot/warm/cold placement to the served workload's routing and masks.
+        self.surv_path = surv_path
+        self.surv: Optional[dict] = None
+        if surv_path:
+            E = plan.dims.num_experts
+            H, I = plan.dims.hidden_size, plan.dims.intermediate_size
+            self.surv = {
+                "g": torch.zeros(L, E, H // PAIR_GROUP, dtype=torch.int32),
+                "u": torch.zeros(L, E, H // PAIR_GROUP, dtype=torch.int32),
+                "d": torch.zeros(L, E, I // PAIR_GROUP, dtype=torch.int32),
+                "route": torch.zeros(L, E, dtype=torch.int64),
+            }
         self.nan_slots = 0      # s가 non-finite였던 (slot, proj) 수 — thr[0] 사용으로 처리
         # NaN 진단(옵션): prefill 포함 모든 호출에서 층 입력/act의 유한성을 본다.
         # 층마다 GPU 리덕션 + 동기라 측정용 런에서만 켠다.
@@ -206,6 +220,11 @@ class MaskStats:
         keep = e2 >= (thr * thr).unsqueeze(1)                                # [k, K/2]
         lab = t.label[ids].to(torch.int64).reshape(-1)
         pi = _PROJ_ID[proj]
+        if self.surv is not None:
+            key = ("g", "u", "d")[pi]
+            self.surv[key][layer].index_add_(0, ids, keep.to(torch.int32))
+            if proj is Proj.GATE:
+                self.surv["route"][layer].index_add_(0, ids, torch.ones_like(ids))
         self.keep[layer, pi].index_add_(0, lab, keep.reshape(-1).to(torch.int64))
         self.total[layer, pi].index_add_(0, lab, torch.ones_like(lab))
         self.s_sum[layer, pi] += float(s.sum())
@@ -262,11 +281,26 @@ class MaskStats:
         with open(tmp, "w") as f:
             json.dump(rep, f, indent=1)
         os.replace(tmp, self.out_path)
+        if self.surv is not None:
+            self.dump_surv()
         self._dumped_tokens = self.tokens
         m = rep["total"]["all"]
         logger.info("[prism] mask_stats dump: tokens=%d masked keep=%.4f (warm %.4f / cold %.4f)",
                     self.tokens, m["masked"]["keep_frac"] or float("nan"),
                     m["warm"]["keep_frac"] or float("nan"), m["cold"]["keep_frac"] or float("nan"))
+
+    def dump_surv(self) -> None:
+        """SURV .pt for `surv_to_sparsity.py` (int64 counters + meta)."""
+        out = {k: v.to(torch.int64) for k, v in self.surv.items()}
+        out["meta"] = {
+            "source": "prism mask_stats (served decode, eager)",
+            "score": self.spec.score, "plan": os.environ.get("SGLANG_PRISM_PLAN"),
+            "calib": self.spec.calib.path, "decode_tokens": self.tokens,
+            "nan_slots": self.nan_slots,
+        }
+        tmp = self.surv_path + ".tmp"
+        torch.save(out, tmp)
+        os.replace(tmp, self.surv_path)
 
     def _atexit(self) -> None:
         try:
