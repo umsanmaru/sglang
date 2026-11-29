@@ -52,7 +52,11 @@ def test_recorder_counts_trace_and_flush(tmp_path):
     assert torch.equal(snap["trace"], want)
     # next prefill flushes to disk
     rec.observe(0, torch.zeros(3, K, dtype=torch.int64), graph_flow=False)
+    # arming zeroes before counting, so prefill chunk 1 (7 rows) is kept; chunk 2 has 3 rows
+    assert int(rec.route_prefill[0, 0]) == 10 * K and int(rec.route_prefill[1, 0]) == 7 * K
     blob = torch.load(out, weights_only=False)
+    # the flush runs before chunk 2 is counted
+    assert int(blob["route_prefill"][0, 0]) == 7 * K and int(blob["route_prefill"][1, 0]) == 7 * K
     assert torch.equal(blob["route"], ref) and blob["tokens"] == T
     assert blob["layers"] == [0, 1, 2]
 
@@ -154,3 +158,17 @@ def test_db_roundtrip_and_to_surv(tmp_path):
     assert np.all(surv["d"] <= route[:, :, None])
     f = ra.route_freq(np.array([[2, 4, 0, 0]]), 2)
     assert np.allclose(f, [[2 / 3, 4 / 3, 0, 0]])
+
+
+def test_recorder_numbered_snapshots(tmp_path):
+    rec = RouteRecorder(1, 4, 1, "cpu", str(tmp_path / "r_{n}.pt"))
+    rec.register_layer(0)
+    pre = torch.zeros(2, 1, dtype=torch.int64)
+    rec.observe(0, pre, graph_flow=False)          # arm
+    for turn in range(3):
+        rec.observe(0, torch.tensor([[turn]]), graph_flow=True)
+        rec.observe(0, pre, graph_flow=False)
+    files = sorted(tmp_path.glob("r_*.pt"))
+    assert [f.name for f in files] == ["r_00001.pt", "r_00002.pt", "r_00003.pt"]
+    last = torch.load(files[-1], weights_only=False)
+    assert last["tokens"] == 3 and int(last["route_prefill"][0, 0]) == 2 * 3

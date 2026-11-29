@@ -25,11 +25,12 @@ after the last turn, send one more short request.
 The first flush also **zeroes** the counters: what they hold then can only come from the
 CUDA-graph capture warm-up (the server decodes nothing before its first prefill).
 
-Output (.pt, torch.save): ``{"route": int64 [L, E], "tokens": int, "trace": int16 [n, L, k]
+Output (.pt, torch.save): ``{"route": int64 [L, E], "route_prefill": int64 [L, E] (eager
+prefill selections, cumulative), "time": float, "tokens": int, "trace": int16 [n, L, k]
 (oldest first), "layers": [registered layer ids], "meta": {...}}``. ``route_analysis.py``
 turns it into a planner sparsity DB / SURV file and reports per-tier coverage.
 
-Enabled by ``SGLANG_PRISM_ROUTE_STATS=<path.pt>`` (default off). The device cost per MoE layer
+Enabled by ``SGLANG_PRISM_ROUTE_STATS=<path.pt>`` (``{n}`` in the path = one file per flush) (default off). The device cost per MoE layer
 is one scatter_add_ (+ one index_copy_ when the trace is on) — a few µs per token in total.
 """
 
@@ -60,6 +61,10 @@ class RouteRecorder:
         self.eager_decode_max_m = int(eager_decode_max_m)
         self.device = torch.device(device)
         self.route = torch.zeros(num_layers, num_experts, dtype=torch.int64, device=self.device)
+        # prefill (eager, non-decode) selections — counted after the flush of the same call,
+        # so snapshot n holds the prefill of every chunk before the one that triggered it.
+        self.route_prefill = torch.zeros(num_layers, num_experts, dtype=torch.int64,
+                                         device=self.device)
         # scatter_add_ source: a fixed buffer so that the captured graph reads a stable address.
         self._ones = torch.ones(max_rows, dtype=torch.int64, device=self.device)
         self.trace_tokens = int(trace_tokens)
@@ -93,12 +98,16 @@ class RouteRecorder:
     def observe(self, layer_idx: int, topk_ids: torch.Tensor, *, graph_flow: bool) -> None:
         """Called once per MoE layer call, before any tier runs. topk_ids [M, k] (device)."""
         m = int(topk_ids.shape[0])
+        ids = topk_ids.reshape(-1)
+        n = ids.numel()
         if not self.is_decode(m, graph_flow):
             if layer_idx == self._first_layer:
                 self.flush()
+            # eager only: a host-side size check is fine here
+            ones = self._ones[:n] if n <= self._ones.numel() else torch.ones(
+                n, dtype=torch.int64, device=self.device)
+            self.route_prefill[layer_idx].scatter_add_(0, ids.to(torch.int64), ones)
             return
-        ids = topk_ids.reshape(-1)
-        n = ids.numel()
         if n > self._ones.numel():
             # Larger than any decode batch we sized for; grow outside capture only.
             if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -118,6 +127,7 @@ class RouteRecorder:
     @torch.no_grad()
     def reset(self) -> None:
         self.route.zero_()
+        self.route_prefill.zero_()
         self.pos.zero_()
         self.written.zero_()
         if self.trace is not None:
@@ -141,6 +151,8 @@ class RouteRecorder:
         tokens = (int(route[layers[0]].sum()) // self.top_k) if layers else 0
         return {
             "route": route,
+            "route_prefill": self.route_prefill.to("cpu"),
+            "time": time.time(),
             "tokens": tokens,
             "trace": trace,
             "trace_written": written,
@@ -166,9 +178,11 @@ class RouteRecorder:
             self.flushes += 1
             snap = self.snapshot()
             if self.out_path:
-                tmp = self.out_path + ".tmp"
+                # "{n}" in the path keeps one cumulative snapshot per flush (per-turn analysis)
+                path = self.out_path.replace("{n}", f"{self.flushes:05d}")
+                tmp = path + ".tmp"
                 torch.save(snap, tmp)
-                os.replace(tmp, self.out_path)
+                os.replace(tmp, path)
             logger.info("[prism] route_stats flush #%d: %d decode tokens, %d trace rows",
                         self.flushes, snap["tokens"], 0 if snap["trace"] is None
                         else snap["trace"].shape[0])
