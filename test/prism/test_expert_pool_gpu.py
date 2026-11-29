@@ -148,3 +148,18 @@ def test_pool_migration_under_cuda_graph_replay():
         sx.copy_(x); sids.copy_(ids); sw.copy_(w)
         g.replay(); torch.cuda.synchronize()
         _check(out.clone(), ref37.run_layer(0, x, ids, w))
+
+
+@cuda_required
+@pytest.mark.parametrize("m", [4, 40])
+def test_prefill_ignores_pool(m):
+    """M > 1 (worklist and grouped prefill): the pool is bypassed and the static tiers compute
+    every expert — output equals the same plan without a pool."""
+    full = _weights(seed=7)
+    ex_pool = _executor(_plan(), full, pool=_pool(full, (1, 4)))
+    ex_ref = _executor(_plan(), full)
+    g = torch.Generator().manual_seed(m)
+    x = (torch.randn(m, H, generator=g) / 4).to(torch.bfloat16).cuda()
+    ids = torch.stack([torch.randperm(E, generator=g)[:TOPK] for _ in range(m)]).cuda()
+    w = torch.rand(m, TOPK, generator=g).cuda()
+    assert torch.equal(ex_pool.run_layer(0, x, ids, w), ex_ref.run_layer(0, x, ids, w))

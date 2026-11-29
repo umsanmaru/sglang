@@ -347,6 +347,7 @@ class PrismExecutor:
         # Per-turn re-planned VRAM expert pool (expert_pool.ExpertPool; None = off). Decode only:
         # pooled experts run on the pool tier, static tiers see a dummy id, kt skips them.
         self._pool = expert_pool
+        self._pool_tiers: dict = {}
         # cold task가 나중에 읽는 qlen — 주소 고정 멤버 (계약 ④의 포인터 경유)
         self._qlen_pin = torch.zeros(1, dtype=torch.int32)
         # graph/stream 경로의 bs별 qlen 버퍼 — 격리 이유는 `_qlen_pin_for` 참조.
@@ -400,7 +401,9 @@ class PrismExecutor:
         if self._pool is not None:
             from sglang.srt.layers.moe.prism.expert_pool import extend_for_dummy
 
-            self._tiers[layer_idx] = extend_for_dummy(self._tiers[layer_idx])
+            # decode-only copy whose hot/warm runners accept the dummy expert id E; prefill keeps
+            # the original tiers (grouped kernels check row_off against the grouping's E).
+            self._pool_tiers[layer_idx] = extend_for_dummy(self._tiers[layer_idx])
             if has_cold:
                 self._cold.set_layer_gpu_experts_mask(layer_idx, self._pool.masks[layer_idx])
         self._layer_cold_gpu[layer_idx] = cold_gpu is not None
@@ -608,6 +611,7 @@ class PrismExecutor:
         if pool_on:
             # decode: pooled experts -> pool tier; hot/warm see the empty dummy id; kt skips them
             gpu_ids, pool_ids = pool.remap(layer_idx, topk_ids)
+            tiers = self._pool_tiers[layer_idx]
         elif pool is not None:
             pool.masks_off(layer_idx)        # prefill: every expert from the static tiers
 
