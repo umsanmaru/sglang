@@ -235,6 +235,11 @@ class TurnReplanner:
         self.stats: list = []
         self._last_prefill = None
         self.max_jobs = 0          # 0 = unlimited (parity tests freeze the placement after N jobs)
+        # bounded migration per job (MB of H2D; the load-time fill is unbounded) and per decode step
+        self.max_job_bytes = float(os.environ.get("SGLANG_PRISM_REPLAN_MAX_JOB_MB", "1024")) * 2 ** 20
+        self.layers_per_step = int(os.environ.get("SGLANG_PRISM_REPLAN_LAYERS_PER_STEP", "6"))
+        self.w_prefill = float(os.environ.get("SGLANG_PRISM_REPLAN_W_PREFILL", "1.0"))
+        self._rowmap: dict = {}
         self.dump_path = None      # write placement_dump() after every apply
         self._scratch = {p: (torch.empty(self.cap[p] * CODE_ROWS, self.N[p], dtype=torch.uint8, device=self.device),
                              torch.empty(self.cap[p], self.N[p], dtype=torch.uint8, device=self.device))
@@ -314,12 +319,13 @@ class TurnReplanner:
         return d, pf
 
     def plan_target(self, f: np.ndarray):
-        """-> ({(l, p): sorted [(e, blk)]}, predicted objective us).  Blocks that the re-solved plan
-        wants hot and the base plan does not hold hot, trimmed per (layer, proj) to the arena capacity
-        by block value f[l, e] * q_blk (host live bytes saved per token)."""
+        """-> ({(l, p): sorted [(e, blk)]}, predicted objective us, {p: block value [L, E, nb]}).
+        Blocks the re-solved plan wants hot and the base plan does not hold hot, trimmed per
+        (layer, proj) to the arena capacity by block value f[l, e] * q_blk (host live bytes saved
+        per token)."""
         idx, lat = self.solver.solve(f)
         hot = self.solver.hot_rows(idx)
-        target = {}
+        target, vals = {}, {}
         for pi, p in enumerate(PROJS):
             nb_all = self.K[p] // BLK
             nb = hot[:, :, pi] // BLK                            # [L, E] desired hot blocks
@@ -340,6 +346,7 @@ class TurnReplanner:
                 li, ei = np.nonzero(full)
                 prom[li, ei, last[li, ei]] = False
             val = f[:, :, None] * self.qblk[p]
+            vals[p] = val
             for l in range(self.L):
                 es, bs = np.nonzero(prom[l])
                 if es.size > self.cap[p]:
@@ -347,7 +354,36 @@ class TurnReplanner:
                     es, bs = es[keep], bs[keep]
                 o = np.lexsort((bs, es))
                 target[(l, p)] = list(zip(es[o].tolist(), bs[o].tolist()))
-        return target, lat
+        return target, lat, vals
+
+    def diff_capped(self, desired, cur, vals, max_bytes):
+        """Bounded migration: the highest-value adds up to max_bytes (all if None); a current block
+        leaves only when its (layer, proj) arena needs the room (lowest value first, never one the new
+        plan wants).  Returns (target, adds, removes) per (l, p)."""
+        cand = []
+        for key, D in desired.items():
+            l, p = key
+            for e, b in set(D) - set(cur.get(key, [])):
+                cand.append((float(vals[p][l, e, b]), key, e, b))
+        cand.sort(key=lambda t: -t[0])
+        take, used = {}, 0
+        for v, key, e, b in cand:
+            nbytes = self.blk_bytes[key[1]]
+            if max_bytes is not None and used + nbytes > max_bytes:
+                continue
+            take.setdefault(key, []).append((e, b)); used += nbytes
+        target, adds, removes = {}, {}, {}
+        for key, D in desired.items():
+            l, p = key
+            C = set(cur.get(key, [])); A = take.get(key, [])
+            need = len(C) + len(A) - self.cap[p]
+            R = []
+            if need > 0:
+                rc = sorted(C - set(D), key=lambda eb: float(vals[p][l, eb[0], eb[1]]))
+                R = rc[:need]
+            newset = (C - set(R)) | set(A)
+            target[key] = sorted(newset); adds[key] = sorted(A); removes[key] = sorted(R)
+        return target, adds, removes
 
     def start_job(self, sync: bool = False, prior_only: bool = False) -> Job:
         self._seq += 1
@@ -365,25 +401,21 @@ class TurnReplanner:
         job.tokens = int(d_tok)
         cur = {key: list(a.content) for key, a in
                (((l, p), self.arenas[l][p]) for l in self.arenas for p in PROJS)}
+        max_bytes = None if prior_only else self.max_job_bytes
 
         def work():
             try:
                 t0 = time.perf_counter()
-                f = estimate_freq(self.prior, self.n0, dc, d_tok, pc, p_tok, self.top_k)
-                target, lat = self.plan_target(f)
+                f = estimate_freq(self.prior, self.n0, dc, d_tok, pc, p_tok, self.top_k, w_prefill=self.w_prefill)
+                desired, lat, vals = self.plan_target(f)
                 job.pred_lat_us = lat / 1e3
-                job.target = target
+                target, adds, removes = self.diff_capped(desired, cur, vals, max_bytes)
+                job.target, job.removes = target, removes
                 nstage = {p: 0 for p in PROJS}
-                for key, tgt in target.items():
-                    old = set(cur.get(key, []))
-                    new = set(tgt)
-                    job.removes[key] = sorted(old - new)
-                    adds = sorted(new - old)
+                for key in sorted(adds):
                     l, p = key
-                    lst = []
-                    for e, b in adds:
-                        lst.append((e, b, nstage[p])); nstage[p] += 1
-                    job.adds[key] = lst
+                    job.adds[key] = [(e, b, nstage[p] + i) for i, (e, b) in enumerate(adds[key])]
+                    nstage[p] += len(adds[key])
                 job.solve_s = time.perf_counter() - t0
                 t1 = time.perf_counter()
                 pin = self.device.type == "cuda"
@@ -415,104 +447,164 @@ class TurnReplanner:
             self._thread.start()
         return job
 
-    # poison / restore of the static tier rows of a block
+    # ── static-tier row maps (built once per layer) ────────────────────────────
+    def _block_rows(self, l, p, tier):
+        """[E, nb] store row of each block's first row in its static tier (-1 = not there); the 32 rows
+        of a block are contiguous and ascending there (the loader gathers whole 32-row blocks)."""
+        key = (l, p, tier)
+        m = self._rowmap.get(key)
+        if m is not None:
+            return m
+        h = self.handles[l]
+        idx = h.warm_index[p] if tier == 1 else h.cold_index[p]
+        nb = self.K[p] // BLK
+        m = np.full((self.E, nb), -1, np.int64)
+        if idx is not None:
+            ro, ki = idx[0], idx[1]
+            for e in range(self.E):
+                o0 = int(ro[e]); o1 = int(ro[e + 1]) if len(idx) <= 2 else o0 + int(idx[2][e])
+                seg = ki[o0:o1]
+                if seg.size == 0:
+                    continue
+                starts = np.nonzero(seg % BLK == 0)[0]
+                for i0 in starts:
+                    if i0 + BLK <= seg.size and seg[i0 + BLK - 1] == seg[i0] + BLK - 1 and \
+                            np.all(np.diff(seg[i0:i0 + BLK]) == 1):
+                        m[e, seg[i0] // BLK] = o0 + i0
+        self._rowmap[key] = m
+        return m
+
+    def _table(self, l, p, tier):
+        h = self.handles[l]
+        return h.warm_spec_a[p] if tier == 1 else h.cold_table[p]
+
+    def _poison_batch(self, l, p, blocks):
+        """NaN the static-tier score rows of these blocks (one gather + one scatter per tier)."""
+        if not blocks or os.environ.get("SGLANG_PRISM_REPLAN_DEBUG_NOPOISON") == "1":
+            return
+        eb = np.array(blocks, np.int64)
+        tiers = self.base_tier[p][l, eb[:, 0], eb[:, 1]]
+        for tier in (1, 2):
+            sel = eb[tiers == tier]
+            if not len(sel):
+                continue
+            starts = self._block_rows(l, p, tier)[sel[:, 0], sel[:, 1]]
+            if (starts < 0).any():
+                bad = sel[starts < 0][0]
+                raise RuntimeError(f"L{l} {p} e{bad[0]} block {bad[1]}: not a contiguous 32-row block in tier {tier}")
+            t = self._table(l, p, tier)
+            if t is None:
+                raise RuntimeError(f"L{l} {p}: no live score table for tier {tier}")
+            rows = torch.as_tensor((starts[:, None] + np.arange(BLK)[None]).reshape(-1), device=t.device)
+            orig = t[rows].reshape(len(sel), BLK).cpu().numpy()
+            for (e, b), o in zip(sel.tolist(), orig):
+                self._poisoned[(l, p, e, b)] = (tier, o)
+            t[rows] = float("nan")
+
+    def _restore_batch(self, l, p, blocks):
+        if not blocks:
+            return
+        groups = {1: ([], []), 2: ([], [])}
+        for e, b in blocks:
+            ent = self._poisoned.pop((l, p, e, b), None)
+            if ent is None:
+                continue
+            tier, o = ent
+            groups[tier][0].append((e, b)); groups[tier][1].append(o)
+        for tier, (ebs, origs) in groups.items():
+            if not ebs:
+                continue
+            eb = np.array(ebs, np.int64)
+            starts = self._block_rows(l, p, tier)[eb[:, 0], eb[:, 1]]
+            t = self._table(l, p, tier)
+            rows = torch.as_tensor((starts[:, None] + np.arange(BLK)[None]).reshape(-1), device=t.device)
+            t[rows] = torch.as_tensor(np.stack(origs).reshape(-1), device=t.device, dtype=t.dtype)
+
+    # kept for the unit tests: per-block view of the static rows
     def _static_rows(self, l, p, e, b):
-        k0 = b * BLK
-        h = self.handles[l]
         tier = int(self.base_tier[p][l, e, b])
-        idx = h.warm_index[p] if tier == 1 else h.cold_index[p] if tier == 2 else None
-        if idx is None:
+        if tier == 0:
             return tier, None
-        ro, ki = idx[0], idx[1]
-        o0, o1 = int(ro[e]), int(ro[e + 1])
-        if len(idx) > 2:                      # kt store: padding rows sit at the end of each expert
-            o1 = o0 + int(idx[2][e])
-        seg = ki[o0:o1]
-        pos = np.nonzero((seg >= k0) & (seg < k0 + BLK))[0]
-        if pos.size != BLK:
-            raise RuntimeError(f"L{l} e{e} {p} block {b}: {pos.size} rows in tier {tier}, expected {BLK}")
-        return tier, (o0 + pos).astype(np.int64)
+        s = self._block_rows(l, p, tier)[e, b]
+        return tier, (None if s < 0 else s + np.arange(BLK))
 
-    def _poison(self, l, p, e, b):
-        if os.environ.get("SGLANG_PRISM_REPLAN_DEBUG_NOPOISON") == "1":   # negative control for parity tests only
-            return
-        tier, rows = self._static_rows(l, p, e, b)
-        if rows is None:
-            return
-        h = self.handles[l]
-        t = h.warm_spec_a[p] if tier == 1 else h.cold_table[p]
-        if t is None:
-            raise RuntimeError(f"L{l} {p}: no live score table for tier {tier}")
-        r = torch.as_tensor(rows, device=t.device)
-        self._poisoned[(l, p, e, b)] = (tier, r, t[r].clone())
-        t[r] = float("nan")
+    def _apply_key(self, job, l, p):
+        a = self.arenas[l][p]
+        tgt = job.target[(l, p)]
+        adds, rems = job.adds.get((l, p), []), job.removes.get((l, p), [])
+        if not adds and not rems:
+            return 0, 0
+        nbk = self.K[p] // BLK
+        self._restore_batch(l, p, rems)
+        old = np.array([e * nbk + b for e, b in a.content], np.int64)
+        tg = np.array([e * nbk + b for e, b in tgt], np.int64)
+        ad = np.array([e * nbk + b for e, b, _ in adds], np.int64)
+        aj = np.array([j for _, _, j in adds], np.int64)
+        in_old = np.isin(tg, old)
+        old_order = np.argsort(old)
+        src_old = old_order[np.searchsorted(old[old_order], tg[in_old])] if in_old.any() else np.zeros(0, np.int64)
+        dst_old = np.nonzero(in_old)[0]
+        dst_new = np.nonzero(~in_old)[0]
+        sc_codes, sc_scales = self._scratch[p]
+        cv = sc_codes.view(a.cap, CODE_ROWS, a.n); sv = sc_scales.view(a.cap, 1, a.n)
+        ac = a.codes.view(a.cap, CODE_ROWS, a.n); asv = a.scales.view(a.cap, 1, a.n)
+        dev = self.device
+        if dst_old.size:
+            so = torch.as_tensor(src_old, device=dev); do = torch.as_tensor(dst_old, device=dev)
+            cv[do] = ac[so]; sv[do] = asv[so]
+        if dst_new.size:
+            ad_order = np.argsort(ad)
+            jn = aj[ad_order[np.searchsorted(ad[ad_order], tg[dst_new])]]
+            j0, j1 = int(jn.min()), int(jn.max()) + 1    # one contiguous slice of the pinned staging
+            cuda = dev.type == "cuda"
+            c_dev = job.staged[p][0][j0:j1].to(dev, non_blocking=cuda)
+            s_dev = job.staged[p][1][j0:j1].to(dev, non_blocking=cuda)
+            sn = torch.as_tensor(jn - j0, device=dev); dn = torch.as_tensor(dst_new, device=dev)
+            cv[dn] = c_dev[sn]; sv[dn] = s_dev[sn]
+        n = len(tgt)
+        if n:
+            a.codes[: n * CODE_ROWS].copy_(sc_codes[: n * CODE_ROWS])
+            a.scales[:n].copy_(sc_scales[:n])
+        cnt = np.bincount(tg // nbk, minlength=self.E) * BLK if n else np.zeros(self.E, np.int64)
+        ro = np.zeros(self.E + 1, np.int32); ro[1:] = np.cumsum(cnt)
+        a.row_off.copy_(torch.as_tensor(ro))
+        if n:
+            ki = ((tg % nbk)[:, None] * BLK + np.arange(BLK)[None]).reshape(-1)
+            a.k_index[: n * BLK].copy_(torch.as_tensor(ki.astype(np.int32)).to(torch.uint16))
+        self._poison_batch(l, p, [(e, b) for e, b, _ in adds])
+        a.content = list(tgt)
+        return len(adds), len(rems)
 
-    def _restore(self, l, p, e, b):
-        ent = self._poisoned.pop((l, p, e, b), None)
-        if ent is None:
-            return
-        tier, r, orig = ent
-        h = self.handles[l]
-        t = h.warm_spec_a[p] if tier == 1 else h.cold_table[p]
-        t[r] = orig
-
-    def apply_job(self, job: Job) -> dict:
-        """Main thread, between decode steps."""
+    def apply_job(self, job: Job, layers=None) -> Optional[dict]:
+        """Main thread, between decode steps.  `layers`: apply only these layers now (the rest on later
+        steps, bounding the per-step stall); returns the stats row once the whole job is applied."""
         t0 = time.perf_counter()
         cuda = self.device.type == "cuda"
         if cuda:
             torch.cuda.current_stream().synchronize()      # in-flight replays and their kt tasks done
-        nadd = nrem = 0
-        dev_staged = {}
-        for p in PROJS:
-            c, s = job.staged[p]
-            dev_staged[p] = (c.to(self.device, non_blocking=cuda), s.to(self.device, non_blocking=cuda))
-        for (l, p), tgt in job.target.items():
-            a = self.arenas[l][p]
-            adds, rems = job.adds.get((l, p), []), job.removes.get((l, p), [])
-            if not adds and not rems:
-                continue
-            for e, b in rems:
-                self._restore(l, p, e, b)
-            old_pos = {eb: i for i, eb in enumerate(a.content)}
-            add_pos = {(e, b): j for e, b, j in adds}
-            sc_codes, sc_scales = self._scratch[p]
-            src_old, dst_old, src_new, dst_new = [], [], [], []
-            for i, eb in enumerate(tgt):
-                if eb in old_pos:
-                    src_old.append(old_pos[eb]); dst_old.append(i)
-                else:
-                    src_new.append(add_pos[eb]); dst_new.append(i)
-            cv = sc_codes.view(a.cap, CODE_ROWS, a.n); sv = sc_scales.view(a.cap, 1, a.n)
-            ac = a.codes.view(a.cap, CODE_ROWS, a.n); asv = a.scales.view(a.cap, 1, a.n)
-            if src_old:
-                so = torch.as_tensor(src_old, device=self.device); do = torch.as_tensor(dst_old, device=self.device)
-                cv[do] = ac[so]; sv[do] = asv[so]
-            if src_new:
-                sn = torch.as_tensor(src_new, device=self.device); dn = torch.as_tensor(dst_new, device=self.device)
-                cv[dn] = dev_staged[p][0][sn]; sv[dn] = dev_staged[p][1][sn]
-            n = len(tgt)
-            if n:
-                a.codes[: n * CODE_ROWS].copy_(sc_codes[: n * CODE_ROWS])
-                a.scales[:n].copy_(sc_scales[:n])
-            cnt = np.bincount(np.array([e for e, _ in tgt], np.int64), minlength=self.E) * BLK if n else np.zeros(self.E, np.int64)
-            ro = np.zeros(self.E + 1, np.int32); ro[1:] = np.cumsum(cnt)
-            a.row_off.copy_(torch.as_tensor(ro), non_blocking=False)
-            if n:
-                ki = (np.array([b for _, b in tgt], np.int64)[:, None] * BLK + np.arange(BLK)[None]).reshape(-1)
-                a.k_index[: n * BLK].copy_(torch.as_tensor(ki.astype(np.int32)).to(torch.uint16))
-            for e, b, _ in adds:
-                self._poison(l, p, e, b)
-            a.content = list(tgt)
-            nadd += len(adds); nrem += len(rems)
+        if not hasattr(job, "pending"):
+            job.pending = sorted({l for l, _ in job.target})
+            job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
+        todo = job.pending if layers is None else [l for l in job.pending if l in set(layers)]
+        for l in todo:
+            for p in PROJS:
+                if (l, p) in job.target:
+                    na, nr = self._apply_key(job, l, p)
+                    job.nadd += na; job.nrem += nr
+        job.pending = [l for l in job.pending if l not in set(todo)]
         if cuda:
             torch.cuda.current_stream().synchronize()
+        dt = time.perf_counter() - t0
+        job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
+        if job.pending:
+            return None
         resident = sum(len(self.arenas[l][p].content) * self.blk_bytes[p] for l in self.arenas for p in PROJS)
-        row = {"seq": job.seq, "tokens": job.tokens, "adds": nadd, "removes": nrem,
+        row = {"seq": job.seq, "tokens": job.tokens, "adds": job.nadd, "removes": job.nrem,
                "h2d_bytes": int(sum(len(v) * self.blk_bytes[q] for (l, q), v in job.adds.items())),
                "resident_bytes": int(resident), "pred_lat_us": round(job.pred_lat_us, 1),
                "solve_s": round(job.solve_s, 4), "stage_s": round(job.stage_s, 3),
-               "apply_s": round(time.perf_counter() - t0, 4), "error": job.error, "t": time.time()}
+               "apply_s": round(job.apply_s, 4), "apply_steps": job.steps, "max_step_stall_s": round(job.max_step_s, 4),
+               "wait_s": round(time.perf_counter() - job.t_start, 2), "error": job.error, "t": time.time()}
         self.stats.append(row)
         if self.log_path:
             with open(self.log_path, "a") as fh:
@@ -530,7 +622,7 @@ class TurnReplanner:
         if self._job is not None and not self._job.done.is_set():
             return
         if self._job is not None and self._job.done.is_set():
-            return   # a finished job is waiting for its decode-step apply; keep it
+            return   # a finished job is waiting for (or in the middle of) its decode-step apply
         if self.max_jobs and self._seq >= self.max_jobs:
             return
         self.start_job()
@@ -549,9 +641,15 @@ class TurnReplanner:
                 return
             job = self._job
             if job is not None and job.done.is_set():
-                self._job = None
-                if job.error is None:
-                    self.apply_job(job)
+                if job.error is not None:
+                    self._job = None
+                    return
+                if not hasattr(job, "pending"):
+                    job.pending = sorted({l for l, _ in job.target})
+                    job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
+                chunk = job.pending[: self.layers_per_step] if self.layers_per_step > 0 else None
+                if self.apply_job(job, layers=chunk) is not None:
+                    self._job = None
         except Exception:
             logger.exception("[prism] turn re-plan step hook failed; re-plan disabled")
             self.enabled = False

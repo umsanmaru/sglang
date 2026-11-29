@@ -128,7 +128,7 @@ def test_solver_budget_and_monotone(tmp_path):
 
 def test_target_respects_caps_and_base(tmp_path):
     rp, _, f_old = _replanner(tmp_path, gb_frac=0.3)
-    tgt, _ = rp.plan_target(rp.prior)
+    tgt = rp.plan_target(rp.prior)[0]
     for (l, p), lst in tgt.items():
         assert len(lst) <= rp.cap[p]
         assert lst == sorted(lst)
