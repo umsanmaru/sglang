@@ -261,7 +261,7 @@ class PrismExecutor:
                  mask_stats=None,
                  thr_ctrl=None,
                  route_stats=None,
-                 expert_pool=None):
+                 expert_pool=None, turn_replan=None):
         """cold_stream: eager에서도 cold submit/sync를 stream 통합으로 (opt-in).
         force_graph_path: 캡처 없이 graph-safe 경로 강제 (테스트/디버그).
         capture_mode_fn: sglang CudaGraphRunner의 capture 구간(캡처 전 워밍업
@@ -347,6 +347,8 @@ class PrismExecutor:
         # Per-turn re-planned VRAM expert pool (expert_pool.ExpertPool; None = off). Decode only:
         # pooled experts run on the pool tier, static tiers see a dummy id, kt skips them.
         self._pool = expert_pool
+        # Per-turn row-level re-plan (turn_replan.TurnReplanner; None = off). Decode (masked) only.
+        self._replan = turn_replan
         self._pool_tiers: dict = {}
         # cold task가 나중에 읽는 qlen — 주소 고정 멤버 (계약 ④의 포인터 경유)
         self._qlen_pin = torch.zeros(1, dtype=torch.int32)
@@ -406,6 +408,8 @@ class PrismExecutor:
             self._pool_tiers[layer_idx] = extend_for_dummy(self._tiers[layer_idx])
             if has_cold:
                 self._cold.set_layer_gpu_experts_mask(layer_idx, self._pool.masks[layer_idx])
+        if self._replan is not None:
+            self._replan.register_layer(layer_idx, self._tiers[layer_idx], self._cold if has_cold else None)
         self._layer_cold_gpu[layer_idx] = cold_gpu is not None
         self._layer_warm_kt[layer_idx] = warm_kt is not None
 
@@ -628,6 +632,11 @@ class PrismExecutor:
             with _nvtx("pool.gu"):
                 pool.tiers["gateup"].run(hidden, pool_ids, flow.topk_w32, buf, inter, masking=False)
             gu_parts.append(buf)
+        replan_on = self._replan is not None and flow.masking
+        if replan_on:
+            with _nvtx("replan.gu"):
+                gu_parts.append(self._replan.run_gateup(layer_idx, hidden, topk_ids, flow.topk_w32,
+                                                        flow.m, flow.k, inter))
         cold_gu, warm_gu = self._cpu_partials_end(GATEUP, pending, flow, hidden.device)
 
         # rejoin#1: fp32 합 → act → bf16 (계약 ⑤)
@@ -652,6 +661,10 @@ class PrismExecutor:
                 pool.tiers["down"].run(act.reshape(flow.m * flow.k, inter), pool_ids, flow.topk_w32,
                                        buf, 0, x_row_is_pair=True, masking=False)
             down_parts.append(buf)
+        if replan_on:
+            with _nvtx("replan.dn"):
+                down_parts.append(self._replan.run_down(layer_idx, act.reshape(flow.m * flow.k, inter),
+                                                        topk_ids, flow.topk_w32, flow.m, flow.k, h))
         cold_dn, warm_dn = self._cpu_partials_end(DOWN, pending, flow, act.device)
         if pool is not None and not pool_on:
             pool.masks_on(layer_idx)
@@ -662,6 +675,9 @@ class PrismExecutor:
         if flow.masking and self._thr_ctrl is not None:
             # After the rejoin both the GPU tiers and the kt job of this step have counted.
             self._thr_ctrl.step(layer_idx)
+        if (self._replan is not None and not flow.graph_flow and flow.m > 1
+                and layer_idx == max(self._tiers)):
+            self._replan.on_prefill_end()        # the turn's prefill forward just finished
         _nvtx_pop()                               # prism.L{layer_idx}
         return out
 

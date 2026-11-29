@@ -74,6 +74,19 @@ _ENV_POOL_CKPT = "SGLANG_PRISM_POOL_CKPT"
 _ENV_POOL_STAGING_SLOTS = "SGLANG_PRISM_POOL_STAGING_SLOTS"
 _ENV_POOL_PRIOR_TOKENS = "SGLANG_PRISM_POOL_PRIOR_TOKENS"
 _ENV_POOL_LOG = "SGLANG_PRISM_POOL_LOG"
+# Per-turn row-level re-plan (turn_replan.py). GB of VRAM for the delta tier; unset/0 = off.
+_ENV_REPLAN_GB = "SGLANG_PRISM_REPLAN_GB"
+# npz from build_replan_asset.py (v4 Pareto sets, wiki prior, block order, base tiers). Required.
+_ENV_REPLAN_ASSET = "SGLANG_PRISM_REPLAN_ASSET"
+# HF checkpoint dir the migration reads blocks from. Required.
+_ENV_REPLAN_CKPT = "SGLANG_PRISM_REPLAN_CKPT"
+# 0 = keep the load-time (wiki prior) delta content, no per-turn solve (static control).
+_ENV_REPLAN_TURN = "SGLANG_PRISM_REPLAN_TURN"
+_ENV_REPLAN_PRIOR_TOKENS = "SGLANG_PRISM_REPLAN_PRIOR_TOKENS"
+_ENV_REPLAN_LOG = "SGLANG_PRISM_REPLAN_LOG"
+# Tests: stop re-planning after N jobs (the load-time fill is job 1); dump the delta placement (JSON) after each apply.
+_ENV_REPLAN_MAX_JOBS = "SGLANG_PRISM_REPLAN_MAX_JOBS"
+_ENV_REPLAN_DUMP = "SGLANG_PRISM_REPLAN_DUMP"
 
 
 
@@ -237,6 +250,38 @@ class PrismEnvConfig:
     @property
     def pool_prior_tokens(self) -> float:
         return float(self.env.get(_ENV_POOL_PRIOR_TOKENS, "512"))
+
+    @property
+    def replan_gb(self) -> float:
+        return float(self.env.get(_ENV_REPLAN_GB, "0") or 0)
+
+    @property
+    def replan_asset(self) -> str | None:
+        return self.env.get(_ENV_REPLAN_ASSET)
+
+    @property
+    def replan_ckpt(self) -> str | None:
+        return self.env.get(_ENV_REPLAN_CKPT)
+
+    @property
+    def replan_turn(self) -> bool:
+        return self.env.get(_ENV_REPLAN_TURN, "1") == "1"
+
+    @property
+    def replan_prior_tokens(self) -> float:
+        return float(self.env.get(_ENV_REPLAN_PRIOR_TOKENS, "512"))
+
+    @property
+    def replan_log(self) -> str | None:
+        return self.env.get(_ENV_REPLAN_LOG)
+
+    @property
+    def replan_max_jobs(self) -> int:
+        return int(self.env.get(_ENV_REPLAN_MAX_JOBS, "0") or 0)
+
+    @property
+    def replan_dump(self) -> str | None:
+        return self.env.get(_ENV_REPLAN_DUMP)
 
     @property
     def pool_log(self) -> str | None:

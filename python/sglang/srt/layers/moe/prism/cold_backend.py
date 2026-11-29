@@ -266,6 +266,14 @@ class KtColdBackend:
             **cold.gate.fmt.cold_load_kwargs(cold),
         )
         self._wrappers[layer_idx] = wrapper
+        if getattr(self, "keep_replan_index", False):
+            # turn_replan: where each K row sits in kt's (padded) store, to poison its score row
+            self._replan_index = getattr(self, "_replan_index", {})
+            self._replan_index[layer_idx] = {
+                p: (sh.row_off.cpu().numpy().astype("int64"),
+                    sh.k_index.cpu().to(torch.int32).numpy().astype("int64"),
+                    sh.real_rows.cpu().numpy().astype("int64"))
+                for p, sh in ((Proj.GATE, cold.gate), (Proj.UP, cold.up), (Proj.DOWN, cold.down))}
         if self.hybrid_masks is not None:
             for node, mask in enumerate(self.hybrid_masks):
                 wrapper.set_node_gpu_experts_mask(node, mask)
@@ -278,6 +286,30 @@ class KtColdBackend:
                 {Proj.GATE: cold.gate, Proj.UP: cold.up, Proj.DOWN: cold.down},
                 torch.device(self._gpu_view_device), fmt=cold.gate.fmt,
             )
+
+    def replan_handles(self, layer_idx: int, proj):
+        """turn_replan: (live wn_sq table kt reads every step, (row_off, k_index, real_rows)) or (None, None)."""
+        idx = getattr(self, "_replan_index", {}).get(layer_idx, {}).get(proj)
+        w = self._wrappers.get(layer_idx)
+        tbls = getattr(w, "_sparsity_tables", None) if w is not None else None
+        if idx is None or not tbls:
+            return None, None
+        return tbls[f"{proj.value}_wn_sq"], idx
+
+    def replan_thr_floor(self, layer_idx: int, eps: float) -> int:
+        """turn_replan: raise zero thresholds of this layer's live kt curves to eps (in place).
+        kt clamps a pair's energy at 0 (NaN -> 0) before `e >= thr^2`, so at thr == 0 nothing in
+        the score tables can mask a pair; with thr >= eps the NaN-poisoned (energy 0) pairs are
+        skipped, and only exact-zero-activation pairs (which contribute nothing) change."""
+        w = self._wrappers.get(layer_idx)
+        tbls = getattr(w, "_sparsity_tables", None) if w is not None else None
+        n = 0
+        for k in ("thr_gate", "thr_up", "thr_down"):
+            t = (tbls or {}).get(k)
+            if t is not None:
+                n += int((t < eps).sum())
+                t.clamp_(min=eps)
+        return n
 
     def set_layer_gpu_experts_mask(self, layer_idx: int, mask: torch.Tensor) -> None:
         """Per-layer expert skip mask (expert_pool): pinned u8 [E], same array on every node
