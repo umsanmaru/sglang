@@ -398,9 +398,11 @@ inline void grouped_mxfp4_impl(
   if (layout == KT_FP4 || layout == KT_TILE4) {
     // slab은 1-D u8(host-register된 kt 메모리)이고 길이는 expert 블록 합(64 B 올림)이라 N과
     // 무관하다 — n_cols는 인자로 받는다 (노드 N shard 행 수). row_off/kidx는 그대로.
+    // kDLCUDA: the long-prompt prefill stream (moe/prism/prefill_stream.py) stages an expert
+    // range of the slab in VRAM and passes that device view with a rebased blk_off.
     RuntimeCheck(layout != KT_TILE4 || cold_n_cols % 256 == 0,
                  "grouped_mxfp4_cold(tile): n_cols ", cold_n_cols, " must be a multiple of 256");
-    TensorMatcher({S}).with_dtype<uint8_t>().with_device<kDLCPU, kDLCUDAHost>().verify(codes);
+    TensorMatcher({S}).with_dtype<uint8_t>().with_device<kDLCPU, kDLCUDAHost, kDLCUDA>().verify(codes);
     TensorMatcher({E1}).with_dtype<int32_t>().with_device(cuda_device).verify(row_off);
     auto R = SymbolicSize{"total_rows"};
     TensorMatcher({R}).with_dtype<uint16_t>().with_device(cuda_device).verify(kidx);
@@ -444,7 +446,7 @@ inline void grouped_mxfp4_impl(
     RuntimeCheck(scales_up && row_off_up && kidx_up, "grouped_mxfp4_gateup: up slot needs all four tensors");
     if (layout == KT_FP4 || layout == KT_TILE4) {
       auto S2 = SymbolicSize{"slab_bytes_up"};
-      TensorMatcher({S2}).with_dtype<uint8_t>().with_device<kDLCPU, kDLCUDAHost>().verify(*codes_up);
+      TensorMatcher({S2}).with_dtype<uint8_t>().with_device<kDLCPU, kDLCUDAHost, kDLCUDA>().verify(*codes_up);
       TensorMatcher({E1}).with_dtype<int32_t>().with_device(cuda_device).verify(*row_off_up);
       auto R2 = SymbolicSize{"total_rows_up"};
       TensorMatcher({R2}).with_dtype<uint16_t>().with_device(cuda_device).verify(*kidx_up);
