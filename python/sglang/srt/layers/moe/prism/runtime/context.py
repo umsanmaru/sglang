@@ -89,6 +89,9 @@ class PrismRuntime:
         self._resources = None
         self._cold = None
         self._executor = None
+        self._pool = None
+        self._pool_checked = False
+        self._route_stats = None
 
     def _warn_unbuilt_kernels(self) -> None:
         """Plan pre-check, warn only: kernel entries this plan can reach that are not built."""
@@ -142,8 +145,9 @@ class PrismRuntime:
                                        nan_probe=self._bindings.config().mask_stats_nan_probe,
                                        thr_ctrl=self.thr_ctrl,
                                        surv_path=self._bindings.config().mask_stats_surv_path)
+            pool = self.expert_pool(device)
             route_stats = None
-            if self._bindings.config().route_stats_path:
+            if self._bindings.config().route_stats_path or (pool is not None and pool.replan):
                 from sglang.srt.layers.moe.prism.route_stats import RouteRecorder
 
                 d = self.plan.dims
@@ -152,6 +156,12 @@ class PrismRuntime:
                     self._bindings.config().route_stats_path,
                     trace_tokens=self._bindings.config().route_stats_trace,
                     max_rows=max(self.max_tokens, 1) * d.top_k)
+            if pool is not None:
+                pool.recorder = route_stats
+                if pool.replan:
+                    from sglang.srt.layers.moe.prism.expert_pool import install_decode_hook
+
+                    install_decode_hook(pool)
             self._executor = PrismExecutor(
                 self.plan, self._resources,
                 self.cold() if (self.has_cold or
@@ -172,8 +182,64 @@ class PrismRuntime:
                 mask_stats=mask_stats,
                 thr_ctrl=self.thr_ctrl,
                 route_stats=route_stats,
+                expert_pool=pool,
             )
         return self._executor
+
+    def expert_pool(self, device):
+        """The VRAM expert pool (expert_pool.py) or None. Built once, before the first layer's
+        full weights are released (method._register_layer fills it per layer)."""
+        cfg = self._bindings.config()
+        if cfg.pool_gb <= 0:
+            return None
+        if self._pool is None:
+            from sglang.srt.layers.moe.prism.expert_pool import (
+                CheckpointReader, ExpertPool, load_asset,
+            )
+
+            if self.fmt.name != "mxfp4":
+                raise NotImplementedError("expert pool supports the mxfp4 store only")
+            if not cfg.pool_asset:
+                raise ValueError("SGLANG_PRISM_POOL_GB needs SGLANG_PRISM_POOL_ASSET")
+            d = self.plan.dims
+            prior, live = load_asset(cfg.pool_asset)
+            slots = ExpertPool.slots_for_bytes(d.hidden_size, d.intermediate_size, cfg.pool_gb * 1e9)
+            reader = CheckpointReader(cfg.pool_ckpt) if cfg.pool_ckpt else None
+            self._pool = ExpertPool(
+                d.num_layers, d.num_experts, d.top_k, d.hidden_size, d.intermediate_size,
+                slots, device, prior=prior, live_bytes=live, n0=cfg.pool_prior_tokens,
+                staging_slots=cfg.pool_staging_slots, reader=reader,
+                replan=cfg.pool_replan and reader is not None, log_path=cfg.pool_log, fmt=self.fmt)
+            self._pool.build_tiers()
+            logger.info("[prism] expert pool: %d slots (%.2f GB), replan=%s, ckpt=%s",
+                        slots, slots * self._pool.geo.slot_bytes() / 1e9, self._pool.replan,
+                        cfg.pool_ckpt)
+        return self._pool
+
+    def fill_expert_pool(self, layer_idx: int, full, device) -> None:
+        """Load-time fill of a layer's initial (wiki-prior) experts from the full weights; the
+        first fill is cross-checked against the checkpoint reader the migration will use."""
+        pool = self.expert_pool(device)
+        if pool is None:
+            return
+        import torch as _t
+
+        from sglang.srt.layers.moe.prism.expert_pool import expert_from_full
+
+        inter = self.plan.dims.intermediate_size
+        n = pool.fill_layer(layer_idx, lambda e: expert_from_full(full, inter, e))
+        if not self._pool_checked and pool.reader is not None:
+            e0 = pool.initial_layer_experts(layer_idx)[:1] or [0]
+            a = expert_from_full(full, inter, e0[0])
+            b = pool.reader.expert(layer_idx, e0[0])
+            for p in a:
+                if not (_t.equal(a[p][0], b[p][0]) and _t.equal(a[p][1], b[p][1])):
+                    raise RuntimeError(f"expert pool: checkpoint reader disagrees with the loader "
+                                       f"for layer {layer_idx} expert {e0[0]} {p}")
+            self._pool_checked = True
+            logger.info("[prism] expert pool: checkpoint reader matches the loader (L%d e%d)",
+                        layer_idx, e0[0])
+        logger.info("[prism] expert pool: layer %d filled %d experts", layer_idx, n)
 
     def cold(self):
         if self._cold is None:

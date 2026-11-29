@@ -335,6 +335,7 @@ class PrismMoEMethod(FusedMoEMethodBase):
             warm_kt=warm_kt,
             fmt=runtime.fmt, w13_scale=full.w13_scale, w2_scale=full.w2_scale,
         )
+        runtime.fill_expert_pool(self.layer_id, full, device)
         del full
         _t2 = _time.perf_counter()
         keep_counter = None

@@ -63,6 +63,17 @@ _ENV_ROUTE_STATS_TRACE = "SGLANG_PRISM_ROUTE_STATS_TRACE"
 # mask_stats: also write per-(layer, expert, pair) survival counters in the planner's SURV
 # format (profiler/scripts/surv_to_sparsity.py). Needs SGLANG_PRISM_MASK_STATS + eager decode.
 _ENV_MASK_STATS_SURV = "SGLANG_PRISM_MASK_STATS_SURV"
+# Per-turn re-planned VRAM expert pool (expert_pool.py). GB of VRAM for whole-expert slots;
+# unset/0 = off. Needs SGLANG_PRISM_POOL_ASSET (f_prior/live_bytes [L,E] .pt).
+_ENV_POOL_GB = "SGLANG_PRISM_POOL_GB"
+_ENV_POOL_ASSET = "SGLANG_PRISM_POOL_ASSET"
+# 1 (default) = re-plan at every turn boundary; 0 = keep the load-time (wiki-prior) pool.
+_ENV_POOL_REPLAN = "SGLANG_PRISM_POOL_REPLAN"
+# HF checkpoint dir the migration reads experts from (safetensors + index json).
+_ENV_POOL_CKPT = "SGLANG_PRISM_POOL_CKPT"
+_ENV_POOL_STAGING_SLOTS = "SGLANG_PRISM_POOL_STAGING_SLOTS"
+_ENV_POOL_PRIOR_TOKENS = "SGLANG_PRISM_POOL_PRIOR_TOKENS"
+_ENV_POOL_LOG = "SGLANG_PRISM_POOL_LOG"
 
 
 
@@ -202,3 +213,31 @@ class PrismEnvConfig:
     @property
     def mask_stats_surv_path(self) -> str | None:
         return self.env.get(_ENV_MASK_STATS_SURV) or None
+
+    @property
+    def pool_gb(self) -> float:
+        return float(self.env.get(_ENV_POOL_GB) or 0)
+
+    @property
+    def pool_asset(self) -> str | None:
+        return self.env.get(_ENV_POOL_ASSET) or None
+
+    @property
+    def pool_replan(self) -> bool:
+        return self.env.get(_ENV_POOL_REPLAN, "1") != "0"
+
+    @property
+    def pool_ckpt(self) -> str | None:
+        return self.env.get(_ENV_POOL_CKPT) or None
+
+    @property
+    def pool_staging_slots(self) -> int:
+        return int(self.env.get(_ENV_POOL_STAGING_SLOTS, "128"))
+
+    @property
+    def pool_prior_tokens(self) -> float:
+        return float(self.env.get(_ENV_POOL_PRIOR_TOKENS, "512"))
+
+    @property
+    def pool_log(self) -> str | None:
+        return self.env.get(_ENV_POOL_LOG) or None

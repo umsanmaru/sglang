@@ -279,6 +279,15 @@ class KtColdBackend:
                 torch.device(self._gpu_view_device), fmt=cold.gate.fmt,
             )
 
+    def set_layer_gpu_experts_mask(self, layer_idx: int, mask: torch.Tensor) -> None:
+        """Per-layer expert skip mask (expert_pool): pinned u8 [E], same array on every node
+        (a pooled expert is skipped on all N shards). The caller keeps the tensor alive."""
+        if self.hybrid_masks is not None:
+            raise ValueError("expert pool masks and cold hybrid masks cannot coexist")
+        wrapper = self._wrappers[layer_idx]
+        for node in range(self._num_nodes):
+            wrapper.set_node_gpu_experts_mask(node, mask)
+
     def gpu_view(self, layer_idx: int):
         """ColdGpuLayer 또는 None (gpu_view_device 미설정)."""
         return self._gpu_views.get(layer_idx)

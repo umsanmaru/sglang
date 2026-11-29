@@ -260,7 +260,8 @@ class PrismExecutor:
                  cold_split: bool = False,
                  mask_stats=None,
                  thr_ctrl=None,
-                 route_stats=None):
+                 route_stats=None,
+                 expert_pool=None):
         """cold_stream: eager에서도 cold submit/sync를 stream 통합으로 (opt-in).
         force_graph_path: 캡처 없이 graph-safe 경로 강제 (테스트/디버그).
         capture_mode_fn: sglang CudaGraphRunner의 capture 구간(캡처 전 워밍업
@@ -343,6 +344,9 @@ class PrismExecutor:
         # Decode routing recorder (route_stats.RouteRecorder; None = off). Graph-safe: its
         # device ops are captured with the layer and replay with it.
         self._route_stats = route_stats
+        # Per-turn re-planned VRAM expert pool (expert_pool.ExpertPool; None = off). Decode only:
+        # pooled experts run on the pool tier, static tiers see a dummy id, kt skips them.
+        self._pool = expert_pool
         # cold task가 나중에 읽는 qlen — 주소 고정 멤버 (계약 ④의 포인터 경유)
         self._qlen_pin = torch.zeros(1, dtype=torch.int32)
         # graph/stream 경로의 bs별 qlen 버퍼 — 격리 이유는 `_qlen_pin_for` 참조.
@@ -393,6 +397,12 @@ class PrismExecutor:
             self._mask_stats.register_layer(layer_idx)
         if self._route_stats is not None:
             self._route_stats.register_layer(layer_idx)
+        if self._pool is not None:
+            from sglang.srt.layers.moe.prism.expert_pool import extend_for_dummy
+
+            self._tiers[layer_idx] = extend_for_dummy(self._tiers[layer_idx])
+            if has_cold:
+                self._cold.set_layer_gpu_experts_mask(layer_idx, self._pool.masks[layer_idx])
         self._layer_cold_gpu[layer_idx] = cold_gpu is not None
         self._layer_warm_kt[layer_idx] = warm_kt is not None
 
@@ -591,15 +601,29 @@ class PrismExecutor:
         if self._route_stats is not None:
             self._route_stats.observe(layer_idx, topk_ids, graph_flow=flow.graph_flow,
                                       num_real=_moe_num_real_rows())
+        pool = self._pool
+        pool_on = pool is not None and flow.m == 1
+        gpu_ids = topk_ids
+        pool_ids = None
+        if pool_on:
+            # decode: pooled experts -> pool tier; hot/warm see the empty dummy id; kt skips them
+            gpu_ids, pool_ids = pool.remap(layer_idx, topk_ids)
+        elif pool is not None:
+            pool.masks_off(layer_idx)        # prefill: every expert from the static tiers
 
         # ── Phase 1: gateup ──────────────────────────────────────────────
         self._observe(layer_idx, GATEUP, hidden, topk_ids, flow)
         pending = self._cpu_partials_begin(layer_idx, GATEUP, hidden, topk_ids, flow)
         gu_parts = self._run_gateup(
-            tiers, hidden, topk_ids, flow.topk_w32, flow.m, flow.k, inter,
+            tiers, hidden, gpu_ids, flow.topk_w32, flow.m, flow.k, inter,
             flow.masking, grouping=flow.grouping, cold_gpu=flow.cold_on_gpu,
             cold_grouping=flow.cold_grouping_gateup, cold_partial=flow.hybrid,
             skip_warm=flow.skip_gpu_warm)
+        if pool_on:
+            buf = torch.empty(flow.m, flow.k, 2 * inter, dtype=torch.bfloat16, device=hidden.device)
+            with _nvtx("pool.gu"):
+                pool.tiers["gateup"].run(hidden, pool_ids, flow.topk_w32, buf, inter, masking=False)
+            gu_parts.append(buf)
         cold_gu, warm_gu = self._cpu_partials_end(GATEUP, pending, flow, hidden.device)
 
         # rejoin#1: fp32 합 → act → bf16 (계약 ⑤)
@@ -614,11 +638,19 @@ class PrismExecutor:
         self._observe(layer_idx, DOWN, act, topk_ids, flow)
         pending = self._cpu_partials_begin(layer_idx, DOWN, act, topk_ids, flow)
         down_parts = self._run_down(
-            tiers, act, topk_ids, flow.topk_w32, flow.m, flow.k, inter, h,
+            tiers, act, gpu_ids, flow.topk_w32, flow.m, flow.k, inter, h,
             flow.masking, grouping=flow.grouping, cold_gpu=flow.cold_on_gpu,
             cold_grouping=flow.cold_grouping_down, cold_partial=flow.hybrid,
             skip_warm=flow.skip_gpu_warm)
+        if pool_on:
+            buf = torch.empty(flow.m, flow.k, h, dtype=torch.bfloat16, device=act.device)
+            with _nvtx("pool.dn"):
+                pool.tiers["down"].run(act.reshape(flow.m * flow.k, inter), pool_ids, flow.topk_w32,
+                                       buf, 0, x_row_is_pair=True, masking=False)
+            down_parts.append(buf)
         cold_dn, warm_dn = self._cpu_partials_end(DOWN, pending, flow, act.device)
+        if pool is not None and not pool_on:
+            pool.masks_on(layer_idx)
 
         # rejoin#2: fp32 합 → router 가중 expert합 → bf16
         with _nvtx("rejoin2.acc+wsum"):

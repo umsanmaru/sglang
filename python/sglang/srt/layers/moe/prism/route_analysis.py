@@ -162,6 +162,49 @@ def route_to_surv(route: np.ndarray, q: dict, meta: Optional[dict] = None) -> di
     return surv
 
 
+# ── expert pool assets ──────────────────────────────────────────────────────
+def demote_hot(raw: dict) -> dict:
+    """Plan JSON with every hot band relabelled warm (adjacent warm bands merged): the VRAM the
+    static hot set used goes to the expert pool (expert_pool.py) instead."""
+    import copy
+
+    out = copy.deepcopy(raw)
+
+    def fix(pp):
+        bands = []
+        for s0, s1, t in pp["bands"]:
+            t = "warm" if t == "hot" else t
+            if bands and bands[-1][2] == t and bands[-1][1] == s0:
+                bands[-1][1] = s1
+            else:
+                bands.append([s0, s1, t])
+        pp["bands"] = bands
+
+    for ov in out.get("overrides", []):
+        for p in ("gate", "up", "down"):
+            if p in ov:
+                fix(ov[p])
+    if "default" in out:
+        for p in ("gate", "up", "down"):
+            if p in out["default"]:
+                fix(out["default"][p])
+    return out
+
+
+def pool_asset(tr: TierRows, freq: np.ndarray, q: dict, f_floor: float = 3.052e-05) -> dict:
+    """f_prior [L,E] and live_bytes [L,E] = host bytes a routed token reads for the expert's
+    non-hot rows (per-pair keep rate x row bytes): the pool's benefit per routed token."""
+    live = np.zeros(freq.shape)
+    for pi, p in enumerate(PROJS):
+        keep_rows = np.repeat(np.asarray(q[p], dtype=np.float64), 2, axis=2)   # pair -> 2 rows
+        K = keep_rows.shape[2]
+        # non-hot rows: everything minus hot rows; hot rows are the plan's hot band rows (the
+        # pool plan has none) — approximate their keep as the expert mean
+        frac_nonhot = 1.0 - tr.rows[0, pi] / float(K)
+        live += keep_rows.sum(2) * frac_nonhot * tr.row_bytes[pi]
+    return {"f_prior": np.maximum(freq, f_floor), "live_bytes": live}
+
+
 # ── CLI ─────────────────────────────────────────────────────────────────────
 def _keep_arg(s: Optional[str]) -> Optional[np.ndarray]:
     if not s:
@@ -204,7 +247,32 @@ def main(argv=None) -> None:
     s.add_argument("--moe-block", default="ffn")
     s.add_argument("--out", required=True)
 
+    dh = sub.add_parser("demote-hot", help="plan JSON with hot bands relabelled warm")
+    dh.add_argument("--plan", required=True)
+    dh.add_argument("--out", required=True)
+
+    pa = sub.add_parser("pool-asset", help="expert pool prior/value asset (.pt)")
+    pa.add_argument("--plan", required=True)
+    pa.add_argument("--db", required=True)
+    pa.add_argument("--moe-block", default="ffn")
+    pa.add_argument("--out", required=True)
     args = ap.parse_args(argv)
+
+    if args.cmd == "demote-hot":
+        raw = json.load(open(args.plan))
+        json.dump(demote_hot(raw), open(args.out, "w"))
+        print(json.dumps({"out": args.out}))
+        return
+    if args.cmd == "pool-asset":
+        import torch
+
+        plan = parse_plan(args.plan)
+        d = plan.dims
+        db = load_sparsity_db(args.db, d.num_layers, d.num_experts, args.moe_block)
+        a = pool_asset(plan_tier_rows(plan), db["freq"], db["q"])
+        torch.save({k: torch.from_numpy(v) for k, v in a.items()}, args.out)
+        print(json.dumps({"out": args.out, "live_bytes_mean": float(a["live_bytes"].mean())}))
+        return
 
     if args.cmd == "to-surv":
         import torch
