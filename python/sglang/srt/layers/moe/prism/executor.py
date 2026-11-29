@@ -612,6 +612,10 @@ class PrismExecutor:
         with _nvtx("rejoin1.acc+act"):
             act = rejoin_gateup(gu_parts + [cold_gu, warm_gu], inter, swiglu_limit,
                                 activation=activation)
+        # The gate/up partials ([M, k, 2*inter] per tier) are consumed: drop them before the
+        # down partials are allocated, so the two phases' temporaries do not coexist (at M=8192
+        # on DSV4 that is ~1.2 GB of peak VRAM). The allocator reuses the blocks in stream order.
+        del gu_parts, cold_gu, warm_gu
 
         # ── Phase 2: down ────────────────────────────────────────────────
         self._observe(layer_idx, DOWN, act, topk_ids, flow)
