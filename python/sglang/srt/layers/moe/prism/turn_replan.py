@@ -353,7 +353,8 @@ class TurnReplanner:
             for tier in (1, 2):
                 self._block_rows(layer, p, tier)
         self._ktmask[layer] = None
-        if cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
+        kt_skip = __import__("os").environ.get("SGLANG_PRISM_REPLAN_KT_SKIP", "1") == "1"
+        if kt_skip and cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
             m = torch.zeros(self.E, dtype=torch.uint8, pin_memory=dev.type == "cuda")
             try:
                 cold_backend.set_layer_gpu_experts_mask(layer, m)
