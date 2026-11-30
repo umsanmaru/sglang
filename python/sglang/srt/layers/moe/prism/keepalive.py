@@ -7,7 +7,9 @@ A busy process on the hyperthread sibling of each core the server is pinned to k
 cores out of C6 (core C-states need both siblings idle) without touching system-wide settings.
 
 SGLANG_PRISM_KEEPALIVE_CPUS="94,95" (default off): one spinner process per listed CPU, killed with the
-server (PR_SET_PDEATHSIG)."""
+server (PR_SET_PDEATHSIG).  The spinners run under SCHED_IDLE: they only get a CPU nobody else wants, so
+they keep the core in C0 without taking time from the server threads that share those CPUs (a normal-
+priority spinner slowed the flask replay: the scheduler/tokenizer processes share the 4 pinned CPUs)."""
 from __future__ import annotations
 
 import ctypes
@@ -33,7 +35,8 @@ def start_keepalive(cpus: str | None) -> list:
         return _PROCS
     for c in [x.strip() for x in cpus.split(",") if x.strip()]:
         p = subprocess.Popen([sys.executable, "-S", "-c",
-                              f"import os; os.sched_setaffinity(0, {{{int(c)}}})\nwhile True: pass"],
+                              f"import os; os.sched_setaffinity(0, {{{int(c)}}}); "
+                              f"os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))\nwhile True: pass"],
                              preexec_fn=_die_with_parent, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         _PROCS.append(p)
