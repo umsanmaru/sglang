@@ -155,3 +155,14 @@ def test_method_compatibility_and_override_without_runtime(monkeypatch):
     assert m._prism_predicate(SimpleNamespace(layer_id=7), None) == {"layer_id": 7}
     assert m._cold_gpu_min_m() is None
     assert m._RUNTIME is None
+
+
+def test_flag_sync_settings():
+    c = config()
+    assert not c.flag_sync and c.flag_sync_cpu == -1
+    assert c.flag_sync_spin_us == 50000 and c.flag_sync_sleep_us == 50
+    c = config({"FLAG_SYNC": "1", "FLAG_SYNC_CPU": "45", "FLAG_SYNC_SPIN_US": "20000",
+                "FLAG_SYNC_SLEEP_US": "100"})
+    assert c.flag_sync and c.flag_sync_cpu == 45
+    assert c.flag_sync_spin_us == 20000 and c.flag_sync_sleep_us == 100
+    assert not config({"FLAG_SYNC": "0"}).flag_sync

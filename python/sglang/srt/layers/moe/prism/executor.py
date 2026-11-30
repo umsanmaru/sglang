@@ -101,6 +101,11 @@ class CpuDispatch(Enum):
     #: 전부 cold stream에 enqueue하고 pinned flag wait 커널로 합류 — host가 어디서도
     #: 블록되지 않는다. ⚠ 실험적·미완 (PrismExecutor.__init__의 경고 참조).
     ASYNC_FLAG = "async_flag"
+    #: graph 경로 전용: submit/sync host node 대신 stream memop 두 개 — doorbell 쓰기(write
+    #: value)와 완료 대기(wait value). kt의 고정 코어 coordinator 스레드가 doorbell을 busy-poll해
+    #: 태스크를 inline으로 돌린다 (kt cpu_backend/flag_sync.h). CUDA 콜백 스레드도 futex 깨우기도
+    #: 없다 — host node당 ~30 µs(깨어 있을 때)~200 µs(C6) 대기가 사라진다.
+    FLAG_SYNC = "flag_sync"
 
 
 #: run_layer의 두 phase 이름. staging 버퍼와 submit 진입점을 고르는 키다.
@@ -258,6 +263,7 @@ class PrismExecutor:
                  warm_cpu_max_m: Optional[int] = None,
                  cold_async: bool = False,
                  cold_split: bool = False,
+                 flag_sync: bool = False,
                  mask_stats=None,
                  thr_ctrl=None,
                  route_stats=None,
@@ -313,6 +319,14 @@ class PrismExecutor:
         # GPU 39 µs가 통째로 숨는다. gateup은 이미 cold가 훨씬 길어 변화 없음(−0.06 µs).
         # 4라운드 반복에서 재현됨.
         self._cold_split = cold_split
+        # flag_sync: graph 경로의 CPU 몫을 FLAG_SYNC로 (cold backend의 coordinator가 돌고 있어야 한다).
+        # site 캐시: (layer, phase, cold/warm, 포인터들) → kt site id. 포인터가 전부 고정이라
+        # 같은 키는 같은 태스크다 — 캡처·워밍업이 반복돼도 site가 늘지 않는다.
+        self._flag_sync = bool(flag_sync)
+        if self._flag_sync and not (cold is not None and getattr(cold, "flag_sync_on", False)):
+            raise ValueError("flag_sync=True needs a cold backend whose flag-sync coordinator is running "
+                             "(KtColdBackend.flag_sync_start)")
+        self._flag_sites: dict = {}
         self._cold_async = cold_async
         if cold_async:
             import warnings
@@ -474,6 +488,10 @@ class PrismExecutor:
         실험적 ASYNC_FLAG > 곁 스트림 SIDE_STREAM > 기본 HOST_BLOCK."""
         if not (cpu_cold or cpu_warm):
             return CpuDispatch.NONE
+        # flag-sync는 graph 경로(캡처·캡처 워밍업)에서만 — eager는 host 경로가 그대로다. hybrid는
+        # graph 경로에서 이미 꺼진다(_plan_flow); 방어적으로 한 번 더.
+        if self._flag_sync and channel.graph_flow and not hybrid:
+            return CpuDispatch.FLAG_SYNC
         has_side_stream = self._res.cold_stream is not None
         if (self._cold_async and has_side_stream
                 and not channel.graph_flow and not hybrid):
@@ -734,6 +752,8 @@ class PrismExecutor:
                 self._hybrid_masks["gu" if port.is_gateup else "dn"][0])
         if dispatch is CpuDispatch.ASYNC_FLAG:
             return self._cold_phase_async(layer_idx, port, x, topk_ids, flow)
+        if dispatch is CpuDispatch.FLAG_SYNC:
+            return self._cold_flag_submit(layer_idx, port, x, topk_ids, flow)
         if dispatch is CpuDispatch.SIDE_STREAM:
             self._cold_side_stream_submit(layer_idx, port, x, topk_ids, flow)
             return None, None
@@ -750,6 +770,8 @@ class PrismExecutor:
             torch.cuda.current_stream().wait_stream(self._res.cold_stream)  # partial H2D 완료
             return pending
         port = self._ports[phase]
+        if dispatch is CpuDispatch.FLAG_SYNC:
+            return self._cold_flag_collect(port, pending, flow, device)
         if dispatch is CpuDispatch.SIDE_STREAM:
             return self._cold_side_stream_join(port, flow.m, device), None
         return self._cold_host_block_collect(port, flow, device)
@@ -760,6 +782,26 @@ class PrismExecutor:
                                 flow: _LayerFlow) -> None:
         """[입력 D2H] → [submit] (enqueue-only, 즉시 반환). `cold.{tag}.window`
         nvtx 구간을 열고 나간다 — 닫는 쪽은 collect다."""
+        st = self._res.staging
+        w_ptr = self._stage_cpu_inputs(port, x, topk_ids, flow)
+        if flow.cpu_cold:
+            with _nvtx(f"cold.{port.tag}.submit"):
+                self._cold_entry(port)(
+                    layer_idx, flow.qlen_ptr, flow.k, st.expert_ids_ptr(),
+                    port.input_ptr(), port.cold_partial_ptr(),
+                    cuda_stream=flow.stream_arg, weights_ptr=w_ptr)
+        if flow.cpu_warm:
+            with _nvtx(f"warm.{port.tag}.submit"):
+                self._cold_entry(port, warm=True)(
+                    layer_idx, flow.qlen_ptr, flow.k, st.expert_ids_ptr(),
+                    port.input_ptr(), port.warm_partial_ptr(),
+                    cuda_stream=flow.stream_arg, weights_ptr=0)
+        _nvtx_push(f"cold.{port.tag}.window")     # CPU expert 연산 재실 구간
+
+    def _stage_cpu_inputs(self, port: _PhasePorts, x: torch.Tensor, topk_ids: torch.Tensor,
+                          flow: _LayerFlow) -> int:
+        """이 phase의 CPU 입력을 staging에 내린다 (HOST_BLOCK·FLAG_SYNC 공통). 반환은 kt에
+        넘길 라우터 가중 포인터 (0 = dense)."""
         st = self._res.staging
         with _nvtx(f"cold.{port.tag}.{port.fill_label}(D2H-block)"):
             # stream 통합 시 non_blocking: kt host node가 같은 stream에 순서대로
@@ -780,20 +822,7 @@ class PrismExecutor:
         if port.is_gateup and flow.masking:
             with _nvtx("cold.fill_topk_w"):
                 st.fill_topk_w(flow.topk_w32, non_blocking=flow.use_cold_stream)
-        w_ptr = st.topk_w_ptr() if flow.masking else 0
-        if flow.cpu_cold:
-            with _nvtx(f"cold.{port.tag}.submit"):
-                self._cold_entry(port)(
-                    layer_idx, flow.qlen_ptr, flow.k, st.expert_ids_ptr(),
-                    port.input_ptr(), port.cold_partial_ptr(),
-                    cuda_stream=flow.stream_arg, weights_ptr=w_ptr)
-        if flow.cpu_warm:
-            with _nvtx(f"warm.{port.tag}.submit"):
-                self._cold_entry(port, warm=True)(
-                    layer_idx, flow.qlen_ptr, flow.k, st.expert_ids_ptr(),
-                    port.input_ptr(), port.warm_partial_ptr(),
-                    cuda_stream=flow.stream_arg, weights_ptr=0)
-        _nvtx_push(f"cold.{port.tag}.window")     # CPU expert 연산 재실 구간
+        return st.topk_w_ptr() if flow.masking else 0
 
     def _cold_host_block_collect(self, port: _PhasePorts, flow: _LayerFlow, device):
         """[블로킹 sync] → [partial H2D]. sync는 두 인스턴스(cold·warm) 모두를
@@ -809,6 +838,46 @@ class PrismExecutor:
             if flow.cpu_warm:
                 warm_p = port.warm_out(flow.m).to(
                     device, non_blocking=flow.use_cold_stream)
+        return cold_p, warm_p
+
+    # ── dispatch: FLAG_SYNC ──────────────────────────────────────────────
+    def _cold_flag_submit(self, layer_idx: int, port: _PhasePorts, x: torch.Tensor,
+                          topk_ids: torch.Tensor, flow: _LayerFlow) -> int:
+        """[입력 D2H] → [doorbell memop]. 반환은 collect가 기다릴 site id.
+
+        입력 D2H는 HOST_BLOCK과 같은 비동기 복사다. doorbell 쓰기는 기본(memory barrier) 플래그라
+        앞선 복사가 CPU에 보인 뒤에 doorbell이 보인다 (flag_sync.h)."""
+        st = self._res.staging
+        w_ptr = self._stage_cpu_inputs(port, x, topk_ids, flow)
+        key = (layer_idx, port.name, flow.cpu_cold, flow.cpu_warm, flow.qlen_ptr, flow.k,
+               st.expert_ids_ptr(), port.input_ptr(), port.cold_partial_ptr(),
+               port.warm_partial_ptr() if flow.cpu_warm else 0, w_ptr)
+        site = self._flag_sites.get(key)
+        if site is None:
+            tasks = []
+            if flow.cpu_cold:
+                tasks.append(self._cold.task(port.name, layer_idx, flow.qlen_ptr, flow.k,
+                                             st.expert_ids_ptr(), port.input_ptr(),
+                                             port.cold_partial_ptr(), w_ptr))
+            if flow.cpu_warm:
+                tasks.append(self._cold.task(port.name, layer_idx, flow.qlen_ptr, flow.k,
+                                             st.expert_ids_ptr(), port.input_ptr(),
+                                             port.warm_partial_ptr(), 0, warm=True))
+            site = self._cold.flag_register(tasks)
+            self._flag_sites[key] = site
+        with _nvtx(f"cold.{port.tag}.flag_signal"):
+            self._cold.flag_signal(flow.stream_arg, site)
+        return site
+
+    def _cold_flag_collect(self, port: _PhasePorts, site: int, flow: _LayerFlow, device):
+        """[wait memop: done == site] → [partial H2D]."""
+        with _nvtx(f"cold.{port.tag}.flag_wait"):
+            self._cold.flag_wait(flow.stream_arg, site)
+        cold_p = warm_p = None
+        if flow.cpu_cold:
+            cold_p = port.cold_out(flow.m).to(device, non_blocking=True)
+        if flow.cpu_warm:
+            warm_p = port.warm_out(flow.m).to(device, non_blocking=True)
         return cold_p, warm_p
 
     def _balance_hybrid(self, ids_cpu: torch.Tensor, num_experts: int, device) -> dict:

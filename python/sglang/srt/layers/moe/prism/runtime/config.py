@@ -41,6 +41,15 @@ _ENV_COLD_ASYNC = "SGLANG_PRISM_COLD_ASYNC"
 # cold submit/sync host node를 곁 스트림에 얹는다 (P2). graph decode에서
 # sync가 hot/warm 커널 완료를 기다리던 가짜 의존을 끊는다 — 실측 down phase −31%.
 _ENV_COLD_SPLIT = "SGLANG_PRISM_COLD_SPLIT"
+# Flag-sync (kt cpu_backend/flag_sync.h): in graph decode, replace the kt submit/sync host nodes with
+# stream write/wait memops and a busy-polling coordinator thread. 1 = on (default off).
+_ENV_FLAG_SYNC = "SGLANG_PRISM_FLAG_SYNC"
+# CPU the coordinator is pinned to. Pick a core no kt worker uses (kt workers sit on cores
+# 0..SGLANG_PRISM_CPUINFER_THREADS-1) and whose sibling the server does not use. -1 = unpinned.
+_ENV_FLAG_SYNC_CPU = "SGLANG_PRISM_FLAG_SYNC_CPU"
+# Busy-poll this long after the last doorbell, then poll with short sleeps (idle server = idle core).
+_ENV_FLAG_SYNC_SPIN_US = "SGLANG_PRISM_FLAG_SYNC_SPIN_US"
+_ENV_FLAG_SYNC_SLEEP_US = "SGLANG_PRISM_FLAG_SYNC_SLEEP_US"
 # 로딩 훅(process_weights_after_loading)의 torch intra-op 스레드 수. model_runner가
 # load_model 진입부에서 전역 1로 고정하는데(평범한 로딩의 memcpy 스레드 경합 방지),
 # prism의 훅은 memcpy가 아니라 층당 3.4 GB를 훑는 K-슬라이스 repack이라 그 값이
@@ -198,6 +207,22 @@ class PrismEnvConfig:
     @property
     def cold_split(self) -> bool:
         return self.env.get(_ENV_COLD_SPLIT) == "1"
+
+    @property
+    def flag_sync(self) -> bool:
+        return self.env.get(_ENV_FLAG_SYNC) == "1"
+
+    @property
+    def flag_sync_cpu(self) -> int:
+        return int(self.env.get(_ENV_FLAG_SYNC_CPU, "-1"))
+
+    @property
+    def flag_sync_spin_us(self) -> int:
+        return int(self.env.get(_ENV_FLAG_SYNC_SPIN_US, "50000"))
+
+    @property
+    def flag_sync_sleep_us(self) -> int:
+        return int(self.env.get(_ENV_FLAG_SYNC_SLEEP_US, "50"))
 
     @property
     def mask_stats_path(self) -> str | None:

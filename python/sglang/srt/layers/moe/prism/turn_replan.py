@@ -724,6 +724,10 @@ class TurnReplanner:
         in the delta tier; kt expert mask when every cold block of all three projections is."""
         if l not in self._wskip:
             return None
+        # SGLANG_PRISM_REPLAN_WARM_SKIP=0: never take fully promoted experts off the warm/kt path (the fix3
+        # behaviour; with SGLANG_PRISM_REPLAN_KT_SKIP=0 and SCAN_NS_PER_KB=0 the re-plan equals fix3).
+        if __import__("os").environ.get("SGLANG_PRISM_REPLAN_WARM_SKIP", "1") != "1":
+            return 0, 0, 0
         promoted = {}
         for p in PROJS:
             nb = self.K[p] // BLK
