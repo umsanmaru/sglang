@@ -112,6 +112,13 @@ class PrismRuntime:
 
     def executor(self, device: torch.device):
         if self._executor is None:
+            import os as _os
+
+            from sglang.srt.layers.moe.prism.keepalive import start_keepalive
+
+            # env-gated (default off): spinners on the hyperthread siblings of the server CPUs keep the
+            # CUDA host-node callback thread out of deep C-states (keepalive.py)
+            start_keepalive(_os.environ.get("SGLANG_PRISM_KEEPALIVE_CPUS"))
             from sglang.srt.layers.moe.prism.executor import PrismExecutor
             from sglang.srt.layers.moe.prism.kernels import resolve_gpu_kernel
             from sglang.srt.layers.moe.prism.resources import (
