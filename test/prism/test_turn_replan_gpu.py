@@ -38,14 +38,14 @@ def _bands_promoted():
     return [[0, 96, "hot"], [96, 128, "warm"], [128, 160, "hot"], [160, 512, "cold"]]
 
 
-def _plan(bands, calib_path):
+def _plan(bands, calib_path, n_layers=1):
     from sglang.srt.layers.moe.prism.numa import numa_node_count
     from sglang.srt.layers.moe.prism.plan import parse_plan, validate_static
 
     nn = numa_node_count()
     shards = [[0, 0, 256], [1, 256, 512]] if nn >= 2 else [[0, 0, 512]]
     ent = {"bands": bands, "cold_shards": shards, "p": P, "lambda": LAM}
-    raw = {"schema_version": 2, "model_id": "test/tiny-mxfp4-replan", "dims": dict(DIMS),
+    raw = {"schema_version": 2, "model_id": "test/tiny-mxfp4-replan", "dims": dict(DIMS, num_layers=n_layers),
            "kernels": {"gpu_warm": "gemv_worklist_mxfp4", "cpu_cold": "kt_tile_k2_mxfp4"},
            "default": {"gate": dict(ent), "up": dict(ent), "down": dict(ent)},
            "sparsity": {"score": "k2wl2", "calib": {"path": calib_path, "sha256": "a" * 64},
@@ -55,18 +55,21 @@ def _plan(bands, calib_path):
     return plan
 
 
-def _calib(tmp_path, thr):
+def _calib(tmp_path, thr, zero=False, n_layers=1):
     from sglang.srt.layers.moe.prism.calib import CalibTables
     from sglang.srt.layers.moe.prism.plan import CalibRef, SparsitySpec
 
     g = torch.Generator().manual_seed(5)
-    blob = {"wn_g": torch.rand(1, E, H, generator=g) + 0.5, "wn_u": torch.rand(1, E, H, generator=g) + 0.5,
-            "wn_d": torch.rand(1, E, I, generator=g) + 0.5,
-            "cg": torch.randn(1, E, H // 2, generator=g) * 0.1, "cu": torch.randn(1, E, H // 2, generator=g) * 0.1,
-            "cd": torch.randn(1, E, I // 2, generator=g) * 0.1}
+    nl = n_layers
+    blob = {"wn_g": torch.rand(nl, E, H, generator=g) + 0.5, "wn_u": torch.rand(nl, E, H, generator=g) + 0.5,
+            "wn_d": torch.rand(nl, E, I, generator=g) + 0.5,
+            "cg": torch.randn(nl, E, H // 2, generator=g) * 0.1, "cu": torch.randn(nl, E, H // 2, generator=g) * 0.1,
+            "cd": torch.randn(nl, E, I // 2, generator=g) * 0.1}
+    if zero:     # what the real calib holds for the hash layers 0-2: uncalibrated, all-zero tables
+        blob = {k: torch.zeros_like(v) for k, v in blob.items()}
     for k in ("tg2l", "tu2l", "td2l"):
-        blob[k] = torch.full((1, E, NG), float(thr))
-    path = tmp_path / f"calib_{thr:g}.pt"
+        blob[k] = torch.full((nl, E, NG), float(thr))
+    path = tmp_path / f"calib_{thr:g}_{int(zero)}_{nl}.pt"
     torch.save(blob, path)
     spec = SparsitySpec(score="k2wl2", calib=CalibRef(path=str(path), sha256="a" * 64),
                         pmax=PMAX, grid=GRID, ng=NG, renorm_it=RENORM)
@@ -84,20 +87,25 @@ def _weights(seed=61):
                 w2_scale=to_f32(torch.stack(s2)))
 
 
-def _executor(plan, calib, w):
+def _executor(plan, calib, w, layers=(0,)):
     from sglang.srt.layers.moe.prism.cold_backend import KtColdBackend
     from sglang.srt.layers.moe.prism.executor import PrismExecutor
     from sglang.srt.layers.moe.prism.numa import numa_node_count
     from sglang.srt.layers.moe.prism.resources import ExecutionResources, ResourceSpec
     from sglang.srt.layers.moe.prism.weights import prepare_layer_weights
 
-    prepared = prepare_layer_weights(0, plan=plan, calib=calib, device=torch.device("cuda"), **w)
+    import copy
+    # private calib copy: the per-layer threshold slices kt reads are views of the CalibTables tensors, and
+    # the re-planner raises zero thresholds in place -- a shared calib would leak that into the references
+    calib = copy.deepcopy(calib)
     cold = KtColdBackend(plan, max_tokens=MAX_TOKENS, num_numa_nodes=numa_node_count(), cpuinfer_threads=4)
     cold.keep_replan_index = True
-    cold.load_layer(0, prepared.cold, prepared.thr)
     spec = ResourceSpec.from_plan(plan, max_tokens=MAX_TOKENS, device=torch.device("cuda"))
     ex = PrismExecutor(plan, ExecutionResources(spec), cold)
-    ex.register_layer(0, prepared)
+    for l in layers:
+        prepared = prepare_layer_weights(l, plan=plan, calib=calib, device=torch.device("cuda"), **w)
+        cold.load_layer(l, prepared.cold, prepared.thr)
+        ex.register_layer(l, prepared)
     return ex
 
 
@@ -115,55 +123,63 @@ class _Reader:
         return codes.view(-1, 16, codes.shape[1])[b], scales.view(-1, 1, scales.shape[1])[b]
 
 
-def _asset(tmp_path):
+def _asset(tmp_path, n_layers=1):
     """One-layer asset; the solver is bypassed (the test sets the target), tiers mirror BASE."""
     nb = 512 // 32
-    t = np.full((1, E, nb), 2, np.uint8); t[..., :2] = 0; t[..., 2:4] = 1
+    t = np.full((n_layers, E, nb), 2, np.uint8); t[..., :2] = 0; t[..., 2:4] = 1
     arrs = {}
     for p in ("gate", "up", "down"):
         arrs[f"tier_{p}"] = t
-        arrs[f"order_{p}"] = np.tile(np.arange(nb, dtype=np.uint8), (1, E, 1))
-        arrs[f"qblk_{p}"] = np.ones((1, E, nb), np.float16)
+        arrs[f"order_{p}"] = np.tile(np.arange(nb, dtype=np.uint8), (n_layers, E, 1))
+        arrs[f"qblk_{p}"] = np.ones((n_layers, E, nb), np.float16)
     path = tmp_path / "asset.npz"
     np.savez(path, lat=np.array([1.0]), pers=np.array([1.0]), reg=np.array([0], np.int32), hh=np.array([0], np.int32),
              hw=np.array([0], np.int32), r_layer=np.array([0], np.int16), r_expert=np.array([0], np.int16),
-             r_proj=np.array([0], np.int8), f_old=np.full((1, E), TOPK / E), budget=np.array(1e9),
+             r_proj=np.array([0], np.int8), f_old=np.full((n_layers, E), TOPK / E), budget=np.array(1e9),
              pinned=np.array(0.0), **arrs)
     return str(path)
 
 
-def _replanner(tmp_path, ex, w):
+def _replanner(tmp_path, ex, w, layers=(0,)):
     from sglang.srt.layers.moe.prism.formats import MXFP4
     from sglang.srt.layers.moe.prism.turn_replan import TurnReplanner
 
-    rp = TurnReplanner(_asset(tmp_path), None, "cuda", budget_bytes=64 * 3 * (16 * 512 + 512), num_layers=1,
+    nl = len(layers)
+    rp = TurnReplanner(_asset(tmp_path, nl), None, "cuda", budget_bytes=nl * 64 * 3 * (16 * 512 + 512), num_layers=nl,
                        num_experts=E, top_k=TOPK, hidden=H, inter=I, fmt=MXFP4)
     rp.reader = _Reader(w)
-    rp.register_layer(0, ex._tiers[0], ex._cold)
+    for l in layers:
+        rp.register_layer(l, ex._tiers[l], ex._cold)
     ex._replan = rp
     rp._initialized = True
     return rp
 
 
-def _migrate(rp, target_blocks):
+def _make_job(rp, target_blocks, layers=(0,), experts=range(E)):
     from sglang.srt.layers.moe.prism.turn_replan import Job
 
     job = Job(seq=rp._seq + 1, t_start=0.0)
     rp._seq += 1
     for p in ("gate", "up", "down"):
-        tgt = sorted((e, b) for e in range(E) for b in target_blocks)
-        old = set(rp.arenas[0][p].content)
-        job.target[(0, p)] = tgt
-        job.removes[(0, p)] = sorted(old - set(tgt))
-        adds = sorted(set(tgt) - old)
-        job.adds[(0, p)] = [(e, b, j) for j, (e, b) in enumerate(adds)]
-        if adds:
-            c, s = zip(*(rp.reader.blocks(0, e, p, [b]) for e, b in adds))
-            job.staged[p] = (torch.cat(c).pin_memory(), torch.cat(s).pin_memory())
-        else:
-            job.staged[p] = (torch.empty(1, 16, rp.N[p], dtype=torch.uint8).pin_memory(),
-                             torch.empty(1, 1, rp.N[p], dtype=torch.uint8).pin_memory())
-    rp.apply_job(job)
+        cs, ss, n = [], [], 0
+        for l in layers:
+            tgt = sorted((e, b) for e in experts for b in target_blocks)
+            old = set(rp.arenas[l][p].content)
+            job.target[(l, p)] = tgt
+            job.removes[(l, p)] = sorted(old - set(tgt))
+            adds = sorted(set(tgt) - old)
+            job.adds[(l, p)] = [(e, b, n + j) for j, (e, b) in enumerate(adds)]
+            n += len(adds)
+            for e, b in adds:
+                c, s = rp.reader.blocks(l, e, p, [b]); cs.append(c); ss.append(s)
+        job.staged[p] = ((torch.cat(cs).pin_memory(), torch.cat(ss).pin_memory()) if cs else
+                         (torch.empty(1, 16, rp.N[p], dtype=torch.uint8).pin_memory(),
+                          torch.empty(1, 1, rp.N[p], dtype=torch.uint8).pin_memory()))
+    return job
+
+
+def _migrate(rp, target_blocks, layers=(0,), experts=range(E)):
+    rp.apply_job(_make_job(rp, target_blocks, layers, experts))
 
 
 def _inputs(m, seed):
@@ -264,3 +280,77 @@ def test_migration_under_cuda_graph_replay(tmp_path):
         sx.copy_(x); sids.copy_(ids); sw.copy_(wt)
         g.replay(); torch.cuda.synchronize()
         _close(out.clone(), ref4.run_layer(0, x, ids, wt, swiglu_limit=10.0))
+
+
+@cuda_required
+@kt_required
+@pytest.mark.parametrize("zero_tables", [False, True])
+def test_empty_delta_tier_is_bit_identical_to_base(tmp_path, zero_tables):
+    """Nothing promoted (or a layer the re-plan never touches): output == the base plan, also for the
+    uncalibrated all-zero score tables of the hash layers.  This is the bug the first flask replays hit:
+    the kt threshold floor alone masked every cold pair of layers 0-2 (energy 0 < floor^2)."""
+    w = _weights()
+    calib, cpath = _calib(tmp_path, 0.0, zero=zero_tables)
+    ex = _executor(_plan(BASE, cpath), calib, w)
+    base = _executor(_plan(BASE, cpath), calib, w)
+    _replanner(tmp_path, ex, w)
+    for s in range(4):
+        x, ids, wt = _inputs(1, 300 + s)
+        a = ex.run_layer(0, x, ids, wt, swiglu_limit=10.0)
+        b = base.run_layer(0, x, ids, wt, swiglu_limit=10.0)
+        torch.cuda.synchronize()
+        assert _close(a, b, tol=1e-3) < 1e-3
+
+
+@cuda_required
+@kt_required
+def test_hash_layer_zero_tables_promoted_once(tmp_path):
+    """All-zero (uncalibrated) score tables + zero threshold, as in the hash layers: promoted rows are
+    computed exactly once (delta tier) and every other row is kept, like the static plan."""
+    w = _weights()
+    calib, cpath = _calib(tmp_path, 0.0, zero=True)
+    ex = _executor(_plan(BASE, cpath), calib, w)
+    ref = _executor(_plan(_bands_promoted(), cpath), calib, w)
+    rp = _replanner(tmp_path, ex, w)
+    _migrate(rp, PROMOTE, experts=range(E // 2))           # half the experts get no delta rows
+    ref_half = _executor(_plan(BASE, cpath), calib, w)
+    for s in range(6):
+        x, ids, wt = _inputs(1, 400 + s)
+        a = ex.run_layer(0, x, ids, wt, swiglu_limit=10.0)
+        e_lo = bool((ids < E // 2).all()); e_hi = bool((ids >= E // 2).all())
+        torch.cuda.synchronize()
+        if e_lo:
+            _close(a, ref.run_layer(0, x, ids, wt, swiglu_limit=10.0))
+        if e_hi:
+            _close(a, ref_half.run_layer(0, x, ids, wt, swiglu_limit=10.0), tol=1e-3)
+
+
+@cuda_required
+@kt_required
+def test_partial_apply_window_every_step(tmp_path):
+    """A job applied over several decode steps (one layer per step): at every step each layer equals the
+    static plan of the placement it holds at that moment (old for not-yet-applied layers, new for applied
+    ones) -- no step sees a half-switched layer."""
+    w = _weights(seed=8)
+    calib, cpath = _calib(tmp_path, 0.05, n_layers=2)
+    ex = _executor(_plan(BASE, cpath, 2), calib, w, layers=(0, 1))
+    rp = _replanner(tmp_path, ex, w, layers=(0, 1))
+    old_b = [[0, 96, "hot"], [96, 128, "warm"], [128, 512, "cold"]]
+    new_b = [[0, 64, "hot"], [64, 128, "warm"], [128, 160, "hot"], [160, 512, "cold"]]
+    ref_old = _executor(_plan(old_b, cpath, 2), calib, w, layers=(0, 1))
+    ref_new = _executor(_plan(new_b, cpath, 2), calib, w, layers=(0, 1))
+    _migrate(rp, (2,), layers=(0, 1))
+    job = _make_job(rp, (4,), layers=(0, 1))
+    def check(state):
+        for s in range(3):
+            x, ids, wt = _inputs(1, 500 + s)
+            for l in (0, 1):
+                a = ex.run_layer(l, x, ids, wt, swiglu_limit=10.0)
+                b = (ref_new if state[l] else ref_old).run_layer(l, x, ids, wt, swiglu_limit=10.0)
+                torch.cuda.synchronize()
+                _close(a, b)
+    check((False, False))
+    assert rp.apply_job(job, layers=[0]) is None            # step 1: layer 0 switched, layer 1 not yet
+    check((True, False))
+    assert rp.apply_job(job, layers=[1]) is not None        # step 2: done
+    check((True, True))

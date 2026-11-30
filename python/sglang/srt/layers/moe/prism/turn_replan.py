@@ -295,7 +295,18 @@ class TurnReplanner:
         if cold_backend is not None:
             # kt's pair mask is `max(e, 0) >= thr^2` (NaN -> 0): a zero threshold (dense hash layers, or a
             # slot whose budget clips to s = 0) would keep a poisoned pair.  thr >= THR_FLOOR fixes that;
-            # THR_FLOOR^2 = 1e-36 is still a normal fp32, so only exact-zero pairs are affected.
+            # THR_FLOOR^2 = 1e-36 is still a normal fp32, so only exact-zero pairs are affected -- PROVIDED the
+            # score weights are non-zero.  The calibration has all-zero wn/pair_dot tables for the hash layers
+            # (0-2: it calibrates the routed-by-score layers only), where every pair's energy is 0 and the
+            # threshold 0; the floor alone would drop every cold pair there.  For such a table, set a = wn^2 = 1
+            # (c stays 0): energy = x0^2 + x1^2 > 0 for every pair that contributes, so at thr = THR_FLOOR the
+            # mask still keeps all of them, and a NaN-poisoned pair is still skipped.
+            for p in PROJS:
+                t = ct[p]
+                if t is not None and t.numel() and not bool((t != 0).any()):
+                    t.fill_(1.0)
+                    logger.info("[prism] turn re-plan: L%d %s kt score table is all zero (uncalibrated layer) "
+                                "-> a := 1 so the threshold floor keeps every live pair", layer, p)
             n = cold_backend.replan_thr_floor(layer, THR_FLOOR)
             if n:
                 logger.info("[prism] turn re-plan: L%d kt threshold floor applied to %d entries", layer, n)
@@ -581,7 +592,7 @@ class TurnReplanner:
         t0 = time.perf_counter()
         cuda = self.device.type == "cuda"
         if cuda:
-            torch.cuda.current_stream().synchronize()      # in-flight replays and their kt tasks done
+            torch.cuda.synchronize()          # every stream: in-flight replays (and their kt host nodes) done
         if not hasattr(job, "pending"):
             job.pending = sorted({l for l, _ in job.target})
             job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
@@ -593,7 +604,7 @@ class TurnReplanner:
                     job.nadd += na; job.nrem += nr
         job.pending = [l for l in job.pending if l not in set(todo)]
         if cuda:
-            torch.cuda.current_stream().synchronize()
+            torch.cuda.synchronize()
         dt = time.perf_counter() - t0
         job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
         if job.pending:
@@ -619,10 +630,9 @@ class TurnReplanner:
         """End of an eager prefill forward (all layers ran): start the turn's job if none is running."""
         if not self.enabled or not self._initialized or not getattr(self, "turn_enabled", True):
             return
-        if self._job is not None and not self._job.done.is_set():
+        if self._job is not None:
+            self._turn_pending = True   # solve this turn as soon as the job in flight is applied
             return
-        if self._job is not None and self._job.done.is_set():
-            return   # a finished job is waiting for (or in the middle of) its decode-step apply
         if self.max_jobs and self._seq >= self.max_jobs:
             return
         self.start_job()
@@ -650,6 +660,9 @@ class TurnReplanner:
                 chunk = job.pending[: self.layers_per_step] if self.layers_per_step > 0 else None
                 if self.apply_job(job, layers=chunk) is not None:
                     self._job = None
+                    if getattr(self, "_turn_pending", False) and not (self.max_jobs and self._seq >= self.max_jobs):
+                        self._turn_pending = False
+                        self.start_job()          # a turn boundary passed while that job was in flight
         except Exception:
             logger.exception("[prism] turn re-plan step hook failed; re-plan disabled")
             self.enabled = False
