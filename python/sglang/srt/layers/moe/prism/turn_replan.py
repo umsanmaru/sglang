@@ -138,23 +138,62 @@ def estimate_freq(prior, n0, decode_counts, d_tok, prefill_counts, p_tok, top_k,
 
 # ── checkpoint blocks ────────────────────────────────────────────────────────
 class BlockReader:
-    """32-row blocks of one routed expert projection, in the GPU store orientation."""
+    """32-row blocks of one routed expert projection, in the GPU store orientation.
+
+    Reads straight from the safetensors files through mmap + torch.frombuffer and slices only the block
+    columns, so the copy (and the page faults behind it) run inside torch ops that release the GIL --
+    a staging thread must not stall the scheduler thread (safetensors.get_tensor reads the whole tensor
+    and holds the GIL; on a cold page cache that cost ~40 s of TTFT on the first turn)."""
 
     def __init__(self, ckpt_dir: str):
+        import mmap
+        import os
+        import struct
+
         from sglang.srt.layers.moe.prism.expert_pool import CheckpointReader
 
-        self.r = CheckpointReader(ckpt_dir)
+        self.r = CheckpointReader(ckpt_dir)            # name format + weight map
+        self._mm, self._hdr = {}, {}
+        self._mmap, self._struct, self._os = mmap, struct, os
+
+    def _tensor(self, name):
+        fn = self.r.weight_map[name]
+        if fn not in self._mm:
+            path = self._os.path.join(self.r.dir, fn)
+            with open(path, "rb") as fh:
+                n = self._struct.unpack("<Q", fh.read(8))[0]
+                self._hdr[fn] = (8 + n, json.loads(fh.read(n)))
+                self._mm[fn] = self._mmap.mmap(fh.fileno(), 0, access=self._mmap.ACCESS_READ)
+        base, hdr = self._hdr[fn]
+        meta = hdr[name]
+        a, b = meta["data_offsets"]
+        return meta, base + a, b - a
+
+    def _raw(self, name):
+        meta, off, n = self._tensor(name)
+        buf = torch.frombuffer(self._mm[self.r.weight_map[name]], dtype=torch.uint8, count=n, offset=off)
+        return meta, buf
 
     def blocks(self, layer: int, e: int, p: str, blks) -> tuple:
-        from sglang.srt.layers.moe.prism.expert_pool import _CKPT_W, expert_rows
+        from sglang.srt.layers.moe.prism.expert_pool import _CKPT_W, e8m0_bytes
 
         nf = self.r.name_fmt
-        w = self.r._get(nf.format(l=layer, e=e, w=_CKPT_W[p], kind="weight"))
-        s = self.r._get(nf.format(l=layer, e=e, w=_CKPT_W[p], kind="scale"))
-        codes, scales = expert_rows(w, s)          # [K/2, N], [K/32, N]
+        wn = nf.format(l=layer, e=e, w=_CKPT_W[p], kind="weight")
+        sn = nf.format(l=layer, e=e, w=_CKPT_W[p], kind="scale")
+        wm, wb = self._raw(wn)                          # codes [N, K/2] (int8/uint8, 1 B)
+        N, K2 = wm["shape"]
+        codes = wb.view(N, K2)
+        sm, sb = self._raw(sn)
+        Ns, K32 = sm["shape"]
+        if sm["dtype"] in ("F8_E8M0", "U8", "I8"):
+            scales = sb.view(Ns, K32)
+        else:                                           # fp32 powers of two (older exports)
+            scales = e8m0_bytes(sb.view(torch.float32).view(Ns, K32))
         b = torch.as_tensor(np.asarray(blks, np.int64))
-        c = codes.view(-1, CODE_ROWS, codes.shape[1])[b]
-        sc = scales.view(-1, 1, scales.shape[1])[b]
+        # store orientation: codes [K/2, N] -> block rows [16 b, 16 b + 16); scales [K/32, N] -> row b
+        cols = (b[:, None] * CODE_ROWS + torch.arange(CODE_ROWS)[None]).reshape(-1)
+        c = codes.index_select(1, cols).t().contiguous().view(len(blks), CODE_ROWS, N)
+        sc = scales.index_select(1, b).t().contiguous().view(len(blks), 1, Ns)
         return c, sc
 
 
