@@ -349,6 +349,9 @@ class TurnReplanner:
             if run is not None:
                 sh = run.shard if p == "down" else (run.gate if p == "gate" else run.up)
                 self._warm_store[layer][p] = (sh.w_flat, sh.s_flat)
+        for p in PROJS:
+            for tier in (1, 2):
+                self._block_rows(layer, p, tier)
         self._ktmask[layer] = None
         if cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
             m = torch.zeros(self.E, dtype=torch.uint8, pin_memory=dev.type == "cuda")
@@ -503,24 +506,27 @@ class TurnReplanner:
                     job.staged[p] = (torch.empty(max(n, 1), CODE_ROWS, self.N[p], dtype=torch.uint8, pin_memory=pin),
                                      torch.empty(max(n, 1), 1, self.N[p], dtype=torch.uint8, pin_memory=pin))
                 for (l, p), lst in job.adds.items():
+                    ws = self._warm_store.get(l, {}).get(p)
+                    if ws is not None and lst:
+                        # warm rows already sit in pinned host memory in the GPU format: one gather per key
+                        wrows = self._rowmap.get((l, p, 1))
+                        arr = np.array(lst, np.int64)
+                        sel = (self.base_tier[p][l, arr[:, 0], arr[:, 1]] == 1)
+                        if wrows is not None:
+                            sel &= wrows[arr[:, 0], arr[:, 1]] >= 0
+                        if sel.any():
+                            blk = torch.as_tensor(wrows[arr[sel, 0], arr[sel, 1]] // BLK)
+                            js = torch.as_tensor(arr[sel, 2])
+                            job.staged[p][0][js] = ws[0].view(-1, CODE_ROWS, ws[0].shape[1])[blk]
+                            job.staged[p][1][js] = ws[1].view(-1, 1, ws[1].shape[1])[blk]
+                            job.n_from_warm += int(sel.sum())
+                        lst = [t for t, s_ in zip(lst, sel) if not s_]
                     by_e = {}
                     for e, b, j in lst:
                         by_e.setdefault(e, []).append((b, j))
-                    ws = self._warm_store.get(l, {}).get(p)
                     for e, bj in by_e.items():
                         while self._in_prefill:      # never compete with a prefill for host memory / the GIL
                             time.sleep(0.002)
-                        if ws is not None:
-                            wrows = self._block_rows(l, p, 1)
-                            from_warm = [(b, j) for b, j in bj if self.base_tier[p][l, e, b] == 1 and wrows[e, b] >= 0]
-                            for b, j in from_warm:        # warm rows already sit in pinned host memory, GPU format
-                                r0 = int(wrows[e, b])
-                                job.staged[p][0][j].copy_(ws[0][r0 // 2: r0 // 2 + CODE_ROWS])
-                                job.staged[p][1][j].copy_(ws[1][r0 // BLK: r0 // BLK + 1])
-                            job.n_from_warm += len(from_warm)
-                            bj = [(b, j) for b, j in bj if (b, j) not in set(from_warm)]
-                            if not bj:
-                                continue
                         c, s = self.reader.blocks(l, e, p, [b for b, _ in bj])
                         js = torch.as_tensor([j for _, j in bj])
                         job.staged[p][0][js] = c
@@ -552,18 +558,23 @@ class TurnReplanner:
         idx = h.warm_index[p] if tier == 1 else h.cold_index[p]
         nb = self.K[p] // BLK
         m = np.full((self.E, nb), -1, np.int64)
-        if idx is not None:
+        if idx is not None:      # vectorized: a block start is a row whose 32 rows run k0..k0+31 in one expert
             ro, ki = idx[0], idx[1]
-            for e in range(self.E):
-                o0 = int(ro[e]); o1 = int(ro[e + 1]) if len(idx) <= 2 else o0 + int(idx[2][e])
-                seg = ki[o0:o1]
-                if seg.size == 0:
-                    continue
-                starts = np.nonzero(seg % BLK == 0)[0]
-                for i0 in starts:
-                    if i0 + BLK <= seg.size and seg[i0 + BLK - 1] == seg[i0] + BLK - 1 and \
-                            np.all(np.diff(seg[i0:i0 + BLK]) == 1):
-                        m[e, seg[i0] // BLK] = o0 + i0
+            n = ki.size
+            if n:
+                real_end = (ro[1:] if len(idx) <= 2 else ro[:-1] + idx[2])
+                owner = np.repeat(np.arange(self.E), np.diff(ro))
+                pos = np.arange(n)
+                st = np.nonzero((ki % BLK == 0) & (pos + BLK - 1 < n))[0]
+                if st.size:
+                    endp = st + BLK - 1
+                    ok = (ki[endp] == ki[st] + BLK - 1) & (owner[endp] == owner[st]) & (endp < real_end[owner[st]])
+                    d = np.diff(ki)
+                    if ok.any():   # every step inside the block must be +1 (cumulative check)
+                        good = np.concatenate([[0], np.cumsum(d == 1)])
+                        ok &= (good[endp] - good[st]) == BLK - 1
+                    st = st[ok]
+                    m[owner[st], ki[st] // BLK] = st
         self._rowmap[key] = m
         return m
 
