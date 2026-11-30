@@ -600,6 +600,10 @@ class PrismExecutor:
         if (self._replan is not None and not flow.graph_flow and flow.m > 1
                 and layer_idx == min(self._tiers)):
             self._replan.on_prefill_start()      # staging reads pause during the prefill forward
+        warm_ids_gu = warm_ids_dn = None
+        if self._replan is not None and flow.masking:
+            # decode: experts whose warm rows are all in the delta tier skip the warm GEMV (dummy id)
+            tiers, warm_ids_gu, warm_ids_dn = self._replan.decode_tiers(layer_idx, tiers, topk_ids)
         # ── Phase 1: gateup ──────────────────────────────────────────────
         self._observe(layer_idx, GATEUP, hidden, topk_ids, flow)
         pending = self._cpu_partials_begin(layer_idx, GATEUP, hidden, topk_ids, flow)
@@ -607,7 +611,7 @@ class PrismExecutor:
             tiers, hidden, topk_ids, flow.topk_w32, flow.m, flow.k, inter,
             flow.masking, grouping=flow.grouping, cold_gpu=flow.cold_on_gpu,
             cold_grouping=flow.cold_grouping_gateup, cold_partial=flow.hybrid,
-            skip_warm=flow.skip_gpu_warm)
+            skip_warm=flow.skip_gpu_warm, warm_ids=warm_ids_gu)
         replan_on = self._replan is not None and flow.masking
         if replan_on:
             with _nvtx("replan.gu"):
@@ -630,7 +634,7 @@ class PrismExecutor:
             tiers, act, topk_ids, flow.topk_w32, flow.m, flow.k, inter, h,
             flow.masking, grouping=flow.grouping, cold_gpu=flow.cold_on_gpu,
             cold_grouping=flow.cold_grouping_down, cold_partial=flow.hybrid,
-            skip_warm=flow.skip_gpu_warm)
+            skip_warm=flow.skip_gpu_warm, warm_ids=warm_ids_dn)
         if replan_on:
             with _nvtx("replan.dn"):
                 down_parts.append(self._replan.run_down(layer_idx, act.reshape(flow.m * flow.k, inter),
@@ -921,7 +925,7 @@ class PrismExecutor:
     def _run_gateup(self, tiers, hidden, topk_ids, topk_weights, m, k, inter,
                     masking, grouping=None, cold_gpu: bool = False,
                     cold_grouping=None, cold_partial: bool = False,
-                    skip_warm: bool = False) -> list:
+                    skip_warm: bool = False, warm_ids=None) -> list:
         """티어별로 [M, k, 2·inter] partial 하나. gate가 앞 절반, up이 뒤 절반.
 
         티어마다 버퍼가 따로인 이유: 셋 다 **같은 열**에 쓰므로(계약 ②의
@@ -946,7 +950,8 @@ class PrismExecutor:
             ctx = torch.cuda.stream(ws) if (ws is not None and self._on_side(tier)) \
                 else nullcontext()
             with ctx, _nvtx(f"{tier.value}.gu"):
-                gu.run(hidden, topk_ids, topk_weights, buf, inter, masking=masking,
+                gu.run(hidden, warm_ids if (warm_ids is not None and tier is Tier.WARM) else topk_ids,
+                       topk_weights, buf, inter, masking=masking,
                        grouping=(cold_grouping if is_cold and cold_grouping is not None else grouping))
             parts.append(buf)
         self._join(ws)
@@ -955,7 +960,7 @@ class PrismExecutor:
     def _run_down(self, tiers, act, topk_ids, topk_weights, m, k, inter, h,
                   masking, grouping=None, cold_gpu: bool = False,
                   cold_grouping=None, cold_partial: bool = False,
-                  skip_warm: bool = False) -> list:
+                  skip_warm: bool = False, warm_ids=None) -> list:
         """act는 expert별 값이라 행이 pair (m, j)다 — x_row_is_pair=True."""
         act2d = act.reshape(m * k, inter)
         ws = self._warm_stream(grouping)
@@ -970,7 +975,8 @@ class PrismExecutor:
             ctx = torch.cuda.stream(ws) if (ws is not None and self._on_side(tier)) \
                 else nullcontext()
             with ctx, _nvtx(f"{tier.value}.dn"):
-                td.run(act2d, topk_ids, topk_weights, buf, 0, x_row_is_pair=True,
+                td.run(act2d, warm_ids if (warm_ids is not None and tier is Tier.WARM) else topk_ids,
+                       topk_weights, buf, 0, x_row_is_pair=True,
                        masking=masking,
                        grouping=(cold_grouping if is_cold and cold_grouping is not None else grouping))
             parts.append(buf)

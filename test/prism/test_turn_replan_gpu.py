@@ -354,3 +354,5 @@ def test_partial_apply_window_every_step(tmp_path):
     check((True, False))
     assert rp.apply_job(job, layers=[1]) is not None        # step 2: done
     check((True, True))
+
+
