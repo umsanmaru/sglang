@@ -36,22 +36,11 @@ def expert_rows(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.T
 
 
 class CheckpointReader:
-    """Weight map and routed-expert tensor naming of an HF safetensors checkpoint (DeepSeek-V4 naming);
-    `_get` reads one tensor."""
+    """Weight map and routed-expert tensor naming of an HF safetensors checkpoint (DeepSeek-V4 naming).
+    turn_replan.BlockReader reads the bytes itself (mmap / pread)."""
 
     def __init__(self, ckpt_dir: str, name_fmt: str = "layers.{l}.ffn.experts.{e}.{w}.{kind}"):
         self.dir = ckpt_dir
         self.name_fmt = name_fmt
         with open(os.path.join(ckpt_dir, "model.safetensors.index.json")) as f:
             self.weight_map = json.load(f)["weight_map"]
-        self._files: dict = {}
-
-    def _get(self, name: str) -> torch.Tensor:
-        from safetensors import safe_open
-
-        fn = self.weight_map[name]
-        h = self._files.get(fn)
-        if h is None:
-            h = safe_open(os.path.join(self.dir, fn), "pt")
-            self._files[fn] = h
-        return h.get_tensor(name)
