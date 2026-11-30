@@ -240,6 +240,7 @@ class TurnReplanner:
         self.layers_per_step = int(os.environ.get("SGLANG_PRISM_REPLAN_LAYERS_PER_STEP", "6"))
         self.w_prefill = float(os.environ.get("SGLANG_PRISM_REPLAN_W_PREFILL", "1.0"))
         self._rowmap: dict = {}
+        self._in_prefill = False
         self.dump_path = None      # write placement_dump() after every apply
         self._scratch = {p: (torch.empty(self.cap[p] * CODE_ROWS, self.N[p], dtype=torch.uint8, device=self.device),
                              torch.empty(self.cap[p], self.N[p], dtype=torch.uint8, device=self.device))
@@ -439,6 +440,8 @@ class TurnReplanner:
                     for e, b, j in lst:
                         by_e.setdefault(e, []).append((b, j))
                     for e, bj in by_e.items():
+                        while self._in_prefill:      # never compete with a prefill for host memory / the GIL
+                            time.sleep(0.002)
                         c, s = self.reader.blocks(l, e, p, [b for b, _ in bj])
                         js = torch.as_tensor([j for _, j in bj])
                         job.staged[p][0][js] = c
@@ -626,9 +629,21 @@ class TurnReplanner:
         return row
 
     # ── hooks ─────────────────────────────────────────────────────────────────
+    def on_prefill_start(self) -> None:
+        """First MoE layer of an eager prefill forward: pause the staging reads until it ends."""
+        self._in_prefill = True
+
     def on_prefill_end(self) -> None:
-        """End of an eager prefill forward (all layers ran): start the turn's job if none is running."""
-        if not self.enabled or not self._initialized or not getattr(self, "turn_enabled", True):
+        """End of an eager prefill forward (all layers ran): start the turn's job if none is running.
+        The very first prefill (the server's warm-up request) also does the load-time fill, synchronously,
+        so no measured request pays for it."""
+        self._in_prefill = False
+        if not self.enabled:
+            return
+        if not self._initialized:
+            self._initial_fill()
+            return
+        if not getattr(self, "turn_enabled", True):
             return
         if self._job is not None:
             self._turn_pending = True   # solve this turn as soon as the job in flight is applied
@@ -637,17 +652,24 @@ class TurnReplanner:
             return
         self.start_job()
 
+    def _initial_fill(self) -> None:
+        try:
+            job = self.start_job(sync=True, prior_only=True)
+            self._job = None
+            if job.error is None:
+                self.apply_job(job)
+        except Exception:
+            logger.exception("[prism] turn re-plan initial fill failed; re-plan disabled")
+            self.enabled = False
+        self._initialized = True
+
     def on_decode_step(self) -> None:
         """Before each decode graph replay: initial fill once, then apply a ready job."""
         if not self.enabled:
             return
         try:
             if not self._initialized:
-                job = self.start_job(sync=True, prior_only=True)
-                self._job = None
-                if job.error is None:
-                    self.apply_job(job)
-                self._initialized = True
+                self._initial_fill()
                 return
             job = self._job
             if job is not None and job.done.is_set():
