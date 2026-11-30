@@ -191,3 +191,29 @@ def test_env_config():
                         "SGLANG_PRISM_REPLAN_CKPT": "/ck", "SGLANG_PRISM_REPLAN_TURN": "0"})
     assert c.replan_gb == 3.0 and c.replan_asset == "/a.npz" and c.replan_ckpt == "/ck" and not c.replan_turn
     assert PrismEnvConfig({}).replan_gb == 0.0
+
+
+def test_warm_origin_blocks_staged_from_warm_store(tmp_path):
+    """Blocks whose base tier is warm are copied from the pinned warm store (GPU format), not read from
+    the checkpoint; the staged bytes equal the warm store rows of that block."""
+    rp, tables, f_old = _replanner(tmp_path)
+    g = torch.Generator().manual_seed(3)
+    for l in range(L):
+        rp._warm_store[l] = {}
+        for p in P:
+            rows = int(rp.handles[l].warm_index[p][0][-1])
+            rp._warm_store[l][p] = (torch.randint(0, 255, (rows // 2, N[p]), generator=g, dtype=torch.uint8),
+                                    torch.randint(0, 255, (rows // 32, N[p]), generator=g, dtype=torch.uint8))
+            for tier in (1, 2):
+                rp._block_rows(l, p, tier)
+    job = rp.start_job(sync=True, prior_only=True)
+    assert job.error is None, job.error
+    assert job.n_from_warm > 0
+    for (l, p), lst in job.adds.items():
+        wr = rp._block_rows(l, p, 1)
+        for e, b, j in lst:
+            if rp.base_tier[p][l, e, b] == 1:
+                r0 = int(wr[e, b])
+                assert torch.equal(job.staged[p][0][j], rp._warm_store[l][p][0][r0 // 2: r0 // 2 + tr.CODE_ROWS])
+                assert torch.equal(job.staged[p][1][j], rp._warm_store[l][p][1][r0 // 32: r0 // 32 + 1])
+                assert (l, e, p, b) not in rp.reader.data
