@@ -413,6 +413,10 @@ class KtColdBackend:
         if not hasattr(self.cpuinfer, "flag_sync_start"):
             raise RuntimeError("SGLANG_PRISM_FLAG_SYNC=1 needs a kt_kernel built with flag-sync "
                                "(ktransformers perf/host-sync)")
+        if device_flags:
+            # the flag words are cuMemHostAlloc'ed in the context current on this thread: make sure it is
+            # torch's primary context (a runtime call makes it current)
+            torch.cuda.synchronize()
         self.cpuinfer.flag_sync_start(int(coord_cpu), int(spin_us), int(idle_sleep_us), bool(device_flags))
 
     @property
