@@ -158,10 +158,24 @@ class PrismRuntime:
                 from sglang.srt.layers.moe.prism.turn_replan import install_decode_hook as _rp_hook
 
                 _rp_hook(replan)
+            cold = self.cold() if (self.has_cold or
+                                   (self.has_warm and self._bindings.warm_kt_enabled(self.fmt))) else None
+            cfg = self._bindings.config()
+            flag_sync = cfg.flag_sync and cold is not None
+            if flag_sync and not cold.flag_sync_on:
+                # env-gated (default off): graph decode joins kt through stream memops and a pinned
+                # busy-polling coordinator instead of host nodes (kt cpu_backend/flag_sync.h)
+                coord = cfg.flag_sync_cpu
+                if 0 <= coord < cfg.cpuinfer_threads:
+                    logger.warning("[prism] SGLANG_PRISM_FLAG_SYNC_CPU=%d is inside the kt worker cores "
+                                   "0..%d: the coordinator will share a core with a kt worker",
+                                   coord, cfg.cpuinfer_threads - 1)
+                cold.flag_sync_start(coord, cfg.flag_sync_spin_us, cfg.flag_sync_sleep_us)
+                logger.info("[prism] flag-sync on: coordinator cpu=%d spin=%dus sleep=%dus",
+                            coord, cfg.flag_sync_spin_us, cfg.flag_sync_sleep_us)
             self._executor = PrismExecutor(
                 self.plan, self._resources,
-                self.cold() if (self.has_cold or
-                                (self.has_warm and self._bindings.warm_kt_enabled(self.fmt))) else None,
+                cold,
                 cold_stream=self._bindings.config().cold_stream,
                 capture_mode_fn=self._bindings.capture_mode_fn(),
                 grouped_min_m=self._bindings.config().parse_grouped_min_m(gmin),
@@ -175,6 +189,7 @@ class PrismRuntime:
                 warm_cpu_max_m=self._bindings.config().warm_cpu_max_m(self.fmt.name, PrismExecutor.COLD_GPU_MIN_M),
                 cold_async=self._bindings.config().cold_async,
                 cold_split=self._bindings.config().cold_split,
+                flag_sync=flag_sync,
                 mask_stats=mask_stats,
                 thr_ctrl=self.thr_ctrl,
                 route_stats=route_stats,
