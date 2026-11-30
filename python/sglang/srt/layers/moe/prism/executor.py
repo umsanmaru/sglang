@@ -597,6 +597,9 @@ class PrismExecutor:
             self._route_stats.observe(layer_idx, topk_ids, graph_flow=flow.graph_flow,
                                       num_real=_moe_num_real_rows())
 
+        if (self._replan is not None and not flow.graph_flow and flow.m > 1
+                and layer_idx == min(self._tiers)):
+            self._replan.on_prefill_start()      # staging reads pause during the prefill forward
         # ── Phase 1: gateup ──────────────────────────────────────────────
         self._observe(layer_idx, GATEUP, hidden, topk_ids, flow)
         pending = self._cpu_partials_begin(layer_idx, GATEUP, hidden, topk_ids, flow)
