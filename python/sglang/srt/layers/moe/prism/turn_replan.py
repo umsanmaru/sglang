@@ -75,6 +75,21 @@ class IncSolver:
         self.f_old = a["f_old"].astype(np.float64)
         self.budget = float(a["budget"]) - float(a["pinned"])
         self.start = np.searchsorted(self.reg, np.arange(self.R))
+        # Promoted rows stay in their static tier, masked (NaN score) but still scanned, unless the whole
+        # region is hot -- then the expert leaves the warm/cold path (dummy id / kt expert mask).  Measured
+        # (fixedcost bench): masked rows keep ~2 ns per dense KB.  Charge it per config so that 90% -> 100%
+        # hot is worth what it saves: lat += f_wiki * SCAN * bytes(promoted rows), zero for an all-hot config.
+        self.hh_base = None
+        self.scan_ns_per_kb = float(__import__("os").environ.get("SGLANG_PRISM_REPLAN_SCAN_NS_PER_KB", "2.0"))
+
+    def set_base(self, base_hot_rows: np.ndarray, kdim: np.ndarray, ncols: np.ndarray):
+        """base_hot_rows [R], kdim [R] (K of the region), ncols [R]: adds the scan term to every config."""
+        self.hh_base = base_hot_rows
+        prom = np.maximum(self.hh - base_hot_rows[self.reg], 0)
+        full = self.hh >= kdim[self.reg]
+        kb = prom * ncols[self.reg] * 0.53125 / 1024.0
+        f = self.f_old[self.rl, self.re][self.reg]
+        self.lat = self.lat + np.where(full, 0.0, f * self.scan_ns_per_kb * kb)
         assert np.all(np.diff(self.reg) >= 0)
 
     def _pick(self, lat, lam):
@@ -174,6 +189,8 @@ class Job:
     target: dict = field(default_factory=dict)     # (l, p) -> sorted [(e, blk)]
     staged: dict = field(default_factory=dict)     # p -> (codes pinned [n,16,N], scales pinned [n,1,N])
     solve_s: float = 0.0
+    n_from_warm: int = 0
+    pending_bytes: int = 0
     stage_s: float = 0.0
     pred_lat_us: float = 0.0
     error: Optional[str] = None
@@ -211,6 +228,13 @@ class TurnReplanner:
         self.base_tier = {p: a[f"tier_{p}"] for p in PROJS}
         self.prior = a["f_old"] / a["f_old"].sum(1, keepdims=True) * top_k
         self.solver = IncSolver(a)
+        kd = np.array([{0: hidden, 1: hidden, 2: inter}[int(p)] for p in self.solver.rp])
+        nc = np.array([{0: inter, 1: inter, 2: hidden}[int(p)] for p in self.solver.rp])
+        bh = np.zeros(self.solver.R, np.int64)
+        for pi, p in enumerate(PROJS):
+            m = self.solver.rp == pi
+            bh[m] = (self.base_tier[p][self.solver.rl[m], self.solver.re[m]] == 0).sum(-1) * BLK
+        self.solver.set_base(bh, kd, nc)
         self.n0 = float(n0)
         self.device = torch.device(device)
         self.fmt = fmt
@@ -241,6 +265,11 @@ class TurnReplanner:
         self.w_prefill = float(os.environ.get("SGLANG_PRISM_REPLAN_W_PREFILL", "1.0"))
         self._rowmap: dict = {}
         self._in_prefill = False
+        self._dtiers: dict = {}
+        self._wskip: dict = {}
+        self._warm_store: dict = {}
+        self._ktmask: dict = {}
+        self._ktmask_saved = None
         self.dump_path = None      # write placement_dump() after every apply
         self._scratch = {p: (torch.empty(self.cap[p] * CODE_ROWS, self.N[p], dtype=torch.uint8, device=self.device),
                              torch.empty(self.cap[p], self.N[p], dtype=torch.uint8, device=self.device))
@@ -293,6 +322,41 @@ class TurnReplanner:
                 tbl, idx = cold_backend.replan_handles(layer, pj[p])
                 ct[p], ci[p] = tbl, idx
         self.handles[layer] = _LayerHandles(wa, wi, ct, ci)
+        # whole-expert skip (decode): warm runners that accept a dummy expert id E with no rows,
+        # per-phase skip vectors, and a kt expert mask (pinned u8 [E]; set = kt skips that expert)
+        import dataclasses
+        from sglang.srt.layers.moe.prism.tiers import LayerTiers
+
+        def ext(obj):
+            kw = {}
+            for f_ in dataclasses.fields(obj):
+                v = getattr(obj, f_.name)
+                if f_.name in ("gate", "up", "shard"):
+                    kw[f_.name] = dataclasses.replace(v, row_off=torch.cat([v.row_off, v.row_off[-1:]]))
+                elif f_.name in ("gate_spec", "up_spec", "spec") and v is not None:
+                    kw[f_.name] = dataclasses.replace(v, thr=torch.cat([v.thr, v.thr[-1:]], 0))
+            return dataclasses.replace(obj, **kw)
+        gu = dict(tiers.gateup); dn = dict(tiers.down)
+        if Tier.WARM in gu:
+            gu[Tier.WARM] = ext(gu[Tier.WARM])
+        if Tier.WARM in dn:
+            dn[Tier.WARM] = ext(dn[Tier.WARM])
+        self._dtiers[layer] = LayerTiers(gateup=gu, down=dn)
+        self._wskip[layer] = (torch.zeros(self.E, dtype=torch.bool, device=dev), torch.zeros(self.E, dtype=torch.bool, device=dev))
+        self._warm_store[layer] = {}
+        for p in PROJS:
+            run = gu_w if p != "down" else dn_w
+            if run is not None:
+                sh = run.shard if p == "down" else (run.gate if p == "gate" else run.up)
+                self._warm_store[layer][p] = (sh.w_flat, sh.s_flat)
+        self._ktmask[layer] = None
+        if cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
+            m = torch.zeros(self.E, dtype=torch.uint8, pin_memory=dev.type == "cuda")
+            try:
+                cold_backend.set_layer_gpu_experts_mask(layer, m)
+                self._ktmask[layer] = m
+            except Exception:
+                logger.warning("[prism] turn re-plan: L%d kt expert mask unavailable; promoted experts stay on kt", layer)
         if cold_backend is not None:
             # kt's pair mask is `max(e, 0) >= thr^2` (NaN -> 0): a zero threshold (dense hash layers, or a
             # slot whose budget clips to s = 0) would keep a poisoned pair.  thr >= THR_FLOOR fixes that;
@@ -313,6 +377,17 @@ class TurnReplanner:
                 logger.info("[prism] turn re-plan: L%d kt threshold floor applied to %d entries", layer, n)
 
     # ── step path ─────────────────────────────────────────────────────────────
+    def decode_tiers(self, layer, tiers, ids):
+        """Decode tiers (WARM accepts the dummy id) and the warm ids of each phase: an expert whose warm
+        rows of that phase are all in the delta tier gets id E (no rows, no work in the warm GEMV)."""
+        dt = self._dtiers.get(layer)
+        if dt is None:
+            return tiers, None, None
+        sgu, sdn = self._wskip[layer]
+        idl = ids.long()
+        dummy = torch.full_like(idl, self.E)
+        return dt, torch.where(sgu[idl], dummy, idl), torch.where(sdn[idl], dummy, idl)
+
     def run_gateup(self, layer, hidden, topk_ids, topk_w32, m, k, inter):
         buf = torch.empty(m, k, 2 * inter, dtype=torch.bfloat16, device=hidden.device)
         self.tiers[layer]["gateup"].run(hidden, topk_ids, topk_w32, buf, inter, masking=False)
@@ -347,16 +422,6 @@ class TurnReplanner:
                               np.broadcast_to(np.arange(nb_all), (L_, E_, nb_all)), axis=-1)
             want = rank < nb[:, :, None]
             prom = want & (self.base_tier[p] != 0)
-            # keep >= 1 cold block per (layer, expert, proj) that has cold rows in the base plan: the kt
-            # instance and the static-equivalent plan (parity reference) both need a non-empty cold set
-            cold = self.base_tier[p] == 2
-            pc = prom & cold
-            full = (pc.sum(-1) == cold.sum(-1)) & (cold.sum(-1) > 0)
-            if full.any():
-                r = np.where(pc, rank, -1)
-                last = r.argmax(-1)
-                li, ei = np.nonzero(full)
-                prom[li, ei, last[li, ei]] = False
             val = f[:, :, None] * self.qblk[p]
             vals[p] = val
             for l in range(self.L):
@@ -422,6 +487,8 @@ class TurnReplanner:
                 desired, lat, vals = self.plan_target(f)
                 job.pred_lat_us = lat / 1e3
                 target, adds, removes = self.diff_capped(desired, cur, vals, max_bytes)
+                job.pending_bytes = int(sum(len(set(D) - set(target[k])) * self.blk_bytes[k[1]]
+                                            for k, D in desired.items()))
                 job.target, job.removes = target, removes
                 nstage = {p: 0 for p in PROJS}
                 for key in sorted(adds):
@@ -439,9 +506,21 @@ class TurnReplanner:
                     by_e = {}
                     for e, b, j in lst:
                         by_e.setdefault(e, []).append((b, j))
+                    ws = self._warm_store.get(l, {}).get(p)
                     for e, bj in by_e.items():
                         while self._in_prefill:      # never compete with a prefill for host memory / the GIL
                             time.sleep(0.002)
+                        if ws is not None:
+                            wrows = self._block_rows(l, p, 1)
+                            from_warm = [(b, j) for b, j in bj if self.base_tier[p][l, e, b] == 1 and wrows[e, b] >= 0]
+                            for b, j in from_warm:        # warm rows already sit in pinned host memory, GPU format
+                                r0 = int(wrows[e, b])
+                                job.staged[p][0][j].copy_(ws[0][r0 // 2: r0 // 2 + CODE_ROWS])
+                                job.staged[p][1][j].copy_(ws[1][r0 // BLK: r0 // BLK + 1])
+                            job.n_from_warm += len(from_warm)
+                            bj = [(b, j) for b, j in bj if (b, j) not in set(from_warm)]
+                            if not bj:
+                                continue
                         c, s = self.reader.blocks(l, e, p, [b for b, _ in bj])
                         js = torch.as_tensor([j for _, j in bj])
                         job.staged[p][0][js] = c
@@ -589,6 +668,36 @@ class TurnReplanner:
         a.content = list(tgt)
         return len(adds), len(rems)
 
+    def _update_skips(self, l):
+        """Expert-level skip after layer l changed: warm phase skip when every warm block of that phase is
+        in the delta tier; kt expert mask when every cold block of all three projections is."""
+        if l not in self._wskip:
+            return None
+        promoted = {}
+        for p in PROJS:
+            nb = self.K[p] // BLK
+            m = np.zeros((self.E, nb), bool)
+            for e, b in self.arenas[l][p].content:
+                m[e, b] = True
+            promoted[p] = m
+        def full(tier, projs):
+            ok = np.ones(self.E, bool); any_rows = np.zeros(self.E, bool)
+            for p in projs:
+                t = self.base_tier[p][l] == tier
+                ok &= ~(t & ~promoted[p]).any(-1)
+                any_rows |= t.any(-1)
+            return ok & any_rows
+        sgu, sdn = self._wskip[l]
+        sgu.copy_(torch.as_tensor(full(1, ("gate", "up"))))
+        sdn.copy_(torch.as_tensor(full(1, ("down",))))
+        fc = full(2, PROJS)
+        if self._ktmask.get(l) is not None:
+            if self._ktmask_saved is not None:          # inside a prefill: update the saved decode copy
+                self._ktmask_saved[l] = torch.as_tensor(fc.astype(np.uint8))
+            else:
+                self._ktmask[l].copy_(torch.as_tensor(fc.astype(np.uint8)))
+        return int(sgu.sum()), int(sdn.sum()), int(fc.sum())
+
     def apply_job(self, job: Job, layers=None) -> Optional[dict]:
         """Main thread, between decode steps.  `layers`: apply only these layers now (the rest on later
         steps, bounding the per-step stall); returns the stats row once the whole job is applied."""
@@ -605,6 +714,7 @@ class TurnReplanner:
                 if (l, p) in job.target:
                     na, nr = self._apply_key(job, l, p)
                     job.nadd += na; job.nrem += nr
+            self._update_skips(l)
         job.pending = [l for l in job.pending if l not in set(todo)]
         if cuda:
             torch.cuda.synchronize()
@@ -618,7 +728,9 @@ class TurnReplanner:
                "resident_bytes": int(resident), "pred_lat_us": round(job.pred_lat_us, 1),
                "solve_s": round(job.solve_s, 4), "stage_s": round(job.stage_s, 3),
                "apply_s": round(job.apply_s, 4), "apply_steps": job.steps, "max_step_stall_s": round(job.max_step_s, 4),
-               "wait_s": round(time.perf_counter() - job.t_start, 2), "error": job.error, "t": time.time()}
+               "wait_s": round(time.perf_counter() - job.t_start, 2), "pending_bytes": job.pending_bytes,
+               "from_warm_store": job.n_from_warm, "skips": self._skip_counts(),
+               "error": job.error, "t": time.time()}
         self.stats.append(row)
         if self.log_path:
             with open(self.log_path, "a") as fh:
@@ -630,14 +742,24 @@ class TurnReplanner:
 
     # ── hooks ─────────────────────────────────────────────────────────────────
     def on_prefill_start(self) -> None:
-        """First MoE layer of an eager prefill forward: pause the staging reads until it ends."""
+        """First MoE layer of an eager prefill forward: pause the staging reads until it ends, and turn the
+        kt expert masks off (prefill computes every row in its static tier)."""
         self._in_prefill = True
+        if self._ktmask_saved is None:
+            self._ktmask_saved = {l: m.clone() for l, m in self._ktmask.items() if m is not None}
+            for m in self._ktmask.values():
+                if m is not None:
+                    m.zero_()
 
     def on_prefill_end(self) -> None:
         """End of an eager prefill forward (all layers ran): start the turn's job if none is running.
         The very first prefill (the server's warm-up request) also does the load-time fill, synchronously,
         so no measured request pays for it."""
         self._in_prefill = False
+        if self._ktmask_saved is not None:
+            for l, m in self._ktmask_saved.items():
+                self._ktmask[l].copy_(m)
+            self._ktmask_saved = None
         if not self.enabled:
             return
         if not self._initialized:
@@ -688,6 +810,11 @@ class TurnReplanner:
         except Exception:
             logger.exception("[prism] turn re-plan step hook failed; re-plan disabled")
             self.enabled = False
+
+    def _skip_counts(self):
+        gu = sum(int(v[0].sum()) for v in self._wskip.values()); dn = sum(int(v[1].sum()) for v in self._wskip.values())
+        kt = sum(int(m.sum()) for m in self._ktmask.values() if m is not None)
+        return {"warm_gu": gu, "warm_dn": dn, "kt": kt}
 
     def placement_dump(self, path: str) -> None:
         """Current delta content as JSON {layer: {proj: [[e, blk], ...]}} (for the static parity plan)."""
