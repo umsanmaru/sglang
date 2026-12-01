@@ -52,6 +52,12 @@ Overhead controls (all env-gated, default off = the behaviour above; see ReplanO
   boundary the flip (scratch -> arena copy, row_off / k_index, score-table poison / restore) is enqueued
   on the decode stream after an event wait.  No device-wide sync; the host waits only for the previous
   step (an event) when it must write kt's host-side score tables.
+* SGLANG_PRISM_REPLAN_PREFILL_VRAM=1: prefill (grouped, M > 1) computes the experts whose host rows of all
+  three projections are all in the delta tier from VRAM: the delta tier runs with a grouping restricted to
+  them, the warm tier (and the cold GPU view) with a grouping that excludes them, kt skips them through its
+  expert mask.  Same mechanism as the cold hybrid split (masked experts get no tiles; zero-initialized
+  partials), no kernel change.  Not bit-identical for those experts' pairs (one bf16-rounded delta partial
+  instead of warm + cold partials, ~1 ulp of the partial scale); every other pair is.  See prefill_plan().
 * SGLANG_PRISM_REPLAN_GATE=skip|shrink: a job runs (or keeps only the regions) whose predicted gain,
   planner objective delta x expected decode tokens, covers the measured apply cost.
 """
@@ -83,6 +89,7 @@ THR_FLOOR = 1e-18         # kt threshold floor (see register_layer)
 # estimate is 43 flips x ~1 ms of host work + the H2D sharing PCIe with the decode's warm reads
 # (1 GB at ~25 GB/s).  Override with SGLANG_PRISM_REPLAN_APPLY_COST="fix_s,per_gb".
 APPLY_COST_SYNC = (0.46, 0.25)
+LANDING_DIV = 8           # async apply: landing buffer = cap / 8 blocks per projection (H2D in chunks)
 APPLY_COST_ASYNC = (0.05, 0.05)
 
 
@@ -117,6 +124,7 @@ class ReplanOpts:
     horizon: str = "session"               # session: max(EMA tokens between jobs, decode tokens so far) | next
     horizon_init: float = 200.0            # decode tokens between jobs, mean of the final5 flask logs (~6800/34)
     backoff: bool = False
+    prefill_vram: bool = False             # prefill reads fully promoted experts from the delta tier
 
     @classmethod
     def from_env(cls, env=None):
@@ -139,7 +147,8 @@ class ReplanOpts:
                    min_decode_tokens=int(g("MIN_DECODE_TOKENS", "0") or 0),
                    fill_at_load=g("FILL_AT_LOAD", "0") == "1", async_apply=async_apply, gate=gate,
                    apply_cost=(fix, per_gb), horizon=horizon,
-                   horizon_init=float(g("GATE_HORIZON_INIT", "200") or 200), backoff=g("BACKOFF", "0") == "1")
+                   horizon_init=float(g("GATE_HORIZON_INIT", "200") or 200), backoff=g("BACKOFF", "0") == "1",
+                   prefill_vram=g("PREFILL_VRAM", "0") == "1")
 
 
 # ── solver (Jun's v4 objective, incremental) ─────────────────────────────────
@@ -457,6 +466,11 @@ class TurnReplanner:
         self.max_stage_blocks = int(max_stage_blocks)
         # per-(layer, proj) capacity: equal bytes per layer, split evenly over the three projections
         blk_bytes = {p: CODE_ROWS * self.N[p] + self.N[p] for p in PROJS}
+        # ASYNC_APPLY needs an H2D landing buffer of LANDING_DIV-th of a (layer, proj) arena per projection; it is
+        # taken out of the delta budget, so the VRAM total stays what SGLANG_PRISM_REPLAN_GB says (8.3 GiB / 43
+        # layers: ~25 MB, 0.3% of the delta tier).
+        if os.environ.get("SGLANG_PRISM_REPLAN_ASYNC_APPLY", "0") == "1":
+            budget_bytes = budget_bytes * (1.0 - 1.0 / (LANDING_DIV * num_layers))
         per_lp = budget_bytes / num_layers / 3
         self.cap = {p: max(1, int(per_lp // blk_bytes[p])) for p in PROJS}
         self.blk_bytes = blk_bytes
@@ -502,19 +516,33 @@ class TurnReplanner:
         cuda = self.device.type == "cuda"
         if self.opts.stage_light:
             slack = 3 * (max(blk_bytes.values()) + 64) + 6 * 64
-            self._stage_buf = torch.empty(int(self.max_job_bytes) + slack, dtype=torch.uint8, pin_memory=cuda)
+            try:
+                self._stage_buf = torch.empty(int(self.max_job_bytes) + slack, dtype=torch.uint8, pin_memory=cuda)
+            except RuntimeError as err:          # no pinned memory: per-job staging tensors (old path)
+                logger.warning("[prism] turn re-plan: persistent pinned staging unavailable (%s); light reads "
+                               "go to per-job buffers", err)
         self._side = None
         self._landing = None
         self._last_flip_ev = None
         self._warm_orig: dict = {}
         if self.opts.async_apply:
-            if not cuda:
-                raise ValueError("SGLANG_PRISM_REPLAN_ASYNC_APPLY needs a CUDA device")
-            self._side = torch.cuda.Stream(device=self.device)
-            # H2D landing of one layer's staged blocks (<= cap per projection), allocated once
-            self._landing = {p: (torch.empty(self.cap[p], CODE_ROWS, self.N[p], dtype=torch.uint8, device=self.device),
-                                 torch.empty(self.cap[p], 1, self.N[p], dtype=torch.uint8, device=self.device))
-                             for p in PROJS}
+            try:
+                if not cuda:
+                    raise RuntimeError("no CUDA device")
+                self._side = torch.cuda.Stream(device=self.device)
+                # H2D landing for staged blocks, cap/LANDING_DIV blocks per projection (a layer's new blocks go
+                # through it in chunks); its bytes come out of the delta budget (see the cap computation)
+                self._landing = {p: (torch.empty(max(1, self.cap[p] // LANDING_DIV), CODE_ROWS, self.N[p],
+                                                 dtype=torch.uint8, device=self.device),
+                                     torch.empty(max(1, self.cap[p] // LANDING_DIV), 1, self.N[p],
+                                                 dtype=torch.uint8, device=self.device))
+                                 for p in PROJS}
+            except RuntimeError as err:          # torch.cuda.OutOfMemoryError is a RuntimeError
+                self._async_fallback(f"setup: {err}")
+        self._pv_host: dict = {}           # PREFILL_VRAM: fully promoted experts per layer (host / device masks)
+        self._pv_keep: dict = {}
+        self._pv_s: dict = {}
+        self._kt_decode_skip = True
         if self.opts != ReplanOpts():
             logger.info("[prism] turn re-plan overhead controls: %s", self.opts)
         logger.info("[prism] turn re-plan: delta tier %.2f GB, cap blocks/layer gate %d up %d down %d, n0 %g",
@@ -586,6 +614,10 @@ class TurnReplanner:
             dn[Tier.WARM] = ext(dn[Tier.WARM])
         self._dtiers[layer] = LayerTiers(gateup=gu, down=dn)
         self._wskip[layer] = (torch.zeros(self.E, dtype=torch.bool, device=dev), torch.zeros(self.E, dtype=torch.bool, device=dev))
+        if self.opts.prefill_vram:
+            self._pv_host[layer] = np.zeros(self.E, bool)
+            self._pv_keep[layer] = torch.ones(self.E, dtype=torch.bool, device=dev)
+            self._pv_s[layer] = torch.zeros(self.E, dtype=torch.bool, device=dev)
         self._warm_store[layer] = {}
         for p in PROJS:
             run = gu_w if p != "down" else dn_w
@@ -597,7 +629,8 @@ class TurnReplanner:
                 self._block_rows(layer, p, tier)
         self._ktmask[layer] = None
         kt_skip = __import__("os").environ.get("SGLANG_PRISM_REPLAN_KT_SKIP", "1") == "1"
-        if kt_skip and cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
+        self._kt_decode_skip = kt_skip        # with PREFILL_VRAM the mask may exist for prefill only
+        if (kt_skip or self.opts.prefill_vram) and cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
             m = torch.zeros(self.E, dtype=torch.uint8, pin_memory=dev.type == "cuda")
             try:
                 cold_backend.set_layer_gpu_experts_mask(layer, m)
@@ -1163,14 +1196,20 @@ class TurnReplanner:
                     do = self._pinned(pl["dst_old"]).to(dev, non_blocking=True)
                     cv[do] = ac[so]; sv[do] = asv[so]
                 if pl["dst_new"].size:
-                    jn = pl["jn"]
-                    j0, j1 = int(jn.min()), int(jn.max()) + 1
+                    # this key's staged blocks are one contiguous staging range; land them in chunks of the
+                    # landing buffer (same side stream, so a chunk is scattered before the next overwrites it)
+                    order = np.argsort(pl["jn"], kind="stable")
+                    jn, dst = pl["jn"][order], pl["dst_new"][order]
                     lc, ls = self._landing[p]
-                    lc[: j1 - j0].copy_(job.staged[p][0][j0:j1], non_blocking=True)
-                    ls[: j1 - j0].copy_(job.staged[p][1][j0:j1], non_blocking=True)
-                    sn = self._pinned(jn - j0).to(dev, non_blocking=True)
-                    dn = self._pinned(pl["dst_new"]).to(dev, non_blocking=True)
-                    cv[dn] = lc[sn]; sv[dn] = ls[sn]
+                    step = lc.shape[0]
+                    for c0 in range(0, jn.size, step):
+                        js, ds = jn[c0: c0 + step], dst[c0: c0 + step]
+                        j0, n_ = int(js[0]), js.size
+                        assert int(js[-1]) - j0 + 1 == n_, "staged range of a key is not contiguous"
+                        lc[:n_].copy_(job.staged[p][0][j0: j0 + n_], non_blocking=True)
+                        ls[:n_].copy_(job.staged[p][1][j0: j0 + n_], non_blocking=True)
+                        dn = self._pinned(ds).to(dev, non_blocking=True)
+                        cv[dn] = lc[:n_]; sv[dn] = ls[:n_]
                 # the flip's small H2D sources, pinned now (kept alive by the plan until the job ends)
                 pl["ro_t"] = self._pinned(pl["ro"])
                 pl["ki_t"] = self._pinned(pl["ki"], torch.int32).to(torch.uint16) if pl["n"] else None
@@ -1261,11 +1300,20 @@ class TurnReplanner:
             a.content = list(pl["tgt"])
             na += len(pl["adds"]); nr += len(pl["rems"])
         self._update_skips(l)
+        self._update_prefill_set(l)
         ev = torch.cuda.Event()
         ev.record(main)
         self._last_flip_ev = ev
         job.keep.append((plans, keep))       # pinned sources stay alive until the job is done
         return na, nr
+
+    def _async_fallback(self, why: str) -> None:
+        """Switch to the default (sync) apply for the rest of the run; logged once.  Nothing half-applied:
+        a build only writes the scratch / landing buffers, the arena changes at the flip."""
+        if self.opts.async_apply:
+            logger.warning("[prism] turn re-plan: async apply unavailable (%s); using the default apply", why)
+        self.opts.async_apply = False
+        self.async_fallback = why
 
     def _init_apply(self, job):
         if not hasattr(job, "pending"):
@@ -1289,7 +1337,16 @@ class TurnReplanner:
             job.built = None
         if job.pending:
             l = job.pending.pop(0)
-            plans, ev_b = self._build_layer(job, l)
+            try:
+                plans, ev_b = self._build_layer(job, l)
+            except RuntimeError as err:          # e.g. OOM of an index tensor: finish this job with the sync apply
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize()
+                job.pending.insert(0, l)
+                self._async_fallback(f"build L{l}: {err}")
+                dt = time.perf_counter() - t0
+                job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
+                return None
             job.built = (l, plans, ev_b)
         dt = time.perf_counter() - t0
         job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
@@ -1331,7 +1388,7 @@ class TurnReplanner:
             sgu.copy_(torch.as_tensor(fgu))
             sdn.copy_(torch.as_tensor(fdn))
         fc = full(2, PROJS)
-        if self._ktmask.get(l) is not None:
+        if self._ktmask.get(l) is not None and self._kt_decode_skip:
             if self._ktmask_saved is not None:          # inside a prefill: update the saved decode copy
                 self._ktmask_saved[l] = torch.as_tensor(fc.astype(np.uint8))
             else:
@@ -1339,6 +1396,70 @@ class TurnReplanner:
         out = int(fgu.sum()), int(fdn.sum()), int(fc.sum())       # host counts: no device read
         self.__dict__.setdefault("_skip_host", {})[l] = out
         return out
+
+    # ── prefill from VRAM (SGLANG_PRISM_REPLAN_PREFILL_VRAM) ────────────────────
+    def prefill_set(self, l) -> np.ndarray:
+        """[E] experts with at least one host (warm/cold) row whose host rows of all three projections are
+        all in the delta tier of layer l."""
+        ok = np.ones(self.E, bool); any_rows = np.zeros(self.E, bool)
+        for p in PROJS:
+            prom = np.zeros((self.E, self.K[p] // BLK), bool)
+            for e, b in self.arenas[l][p].content:
+                prom[e, b] = True
+            host = self.base_tier[p][l] != 0
+            ok &= ~(host & ~prom).any(-1)
+            any_rows |= host.any(-1)
+        return ok & any_rows
+
+    def _update_prefill_set(self, l) -> None:
+        """After layer l changed: the host set and its device masks (stream-ordered, so a prefill enqueued
+        after the switch sees the new set and the new arena together)."""
+        if not self.opts.prefill_vram or l not in self._pv_host:
+            return
+        S = self.prefill_set(l)
+        self._pv_host[l] = S
+        keep, s = torch.as_tensor(~S), torch.as_tensor(S)
+        if self._pv_s[l].is_cuda:
+            keep, s = keep.pin_memory(), s.pin_memory()
+            self._pv_keep[l].copy_(keep, non_blocking=True)
+            self._pv_s[l].copy_(s, non_blocking=True)
+        else:
+            self._pv_keep[l].copy_(keep); self._pv_s[l].copy_(s)
+
+    def prefill_plan(self, layer, topk_ids, flow) -> Optional[dict]:
+        """Called by the executor for each eager grouped (prefill) layer call, before the cold submit.  None:
+        this call runs exactly as before.  Otherwise {warm_g, cold_g, delta_g}: groupings for the warm tier and
+        the cold GPU view (fully promoted experts get no tiles) and for the delta tier (only those experts);
+        the cold CPU path skips them through the kt expert mask written here (the prefill copy; on_prefill_end
+        restores the decode mask).  Declined (None) when a path cannot skip an expert: cold hybrid split, warm
+        on the kt CPU instance, cold on the CPU without a kt mask."""
+        if not self.opts.prefill_vram or flow.masking or flow.grouping is None or flow.graph_flow:
+            return None
+        S = self._pv_host.get(layer)
+        if S is None or not S.any():
+            return None
+        kt = self._ktmask.get(layer)
+        if flow.hybrid or flow.cpu_warm or (flow.cpu_cold and kt is None):
+            return None
+        from sglang.srt.layers.moe.prism.grouping import build_grouping
+
+        if flow.cpu_cold:
+            kt.copy_(torch.as_tensor(S.astype(np.uint8)))
+        g_keep = build_grouping(topk_ids, self.E, expert_mask=self._pv_keep[layer])
+        g_s = build_grouping(topk_ids, self.E, expert_mask=self._pv_s[layer])
+        self.n_prefill_vram = getattr(self, "n_prefill_vram", 0) + 1
+        return {"warm_g": g_keep, "cold_g": g_keep if flow.cold_on_gpu else None, "delta_g": g_s}
+
+    def run_gateup_prefill(self, layer, hidden, topk_ids, topk_w32, m, k, inter, grouping):
+        buf = torch.zeros(m, k, 2 * inter, dtype=torch.bfloat16, device=hidden.device)
+        self.tiers[layer]["gateup"].run(hidden, topk_ids, topk_w32, buf, inter, masking=False, grouping=grouping)
+        return buf
+
+    def run_down_prefill(self, layer, act2d, topk_ids, topk_w32, m, k, h, grouping):
+        buf = torch.zeros(m, k, h, dtype=torch.bfloat16, device=act2d.device)
+        self.tiers[layer]["down"].run(act2d, topk_ids, topk_w32, buf, 0, x_row_is_pair=True, masking=False,
+                                      grouping=grouping)
+        return buf
 
     def apply_job(self, job: Job, layers=None) -> Optional[dict]:
         """Main thread, between decode steps.  `layers`: apply only these layers now (the rest on later
@@ -1358,6 +1479,7 @@ class TurnReplanner:
                     na, nr = self._apply_key(job, l, p)
                     job.nadd += na; job.nrem += nr
             self._update_skips(l)
+            self._update_prefill_set(l)
         job.pending = [l for l in job.pending if l not in set(todo)]
         if cuda:
             torch.cuda.synchronize()
