@@ -316,3 +316,151 @@ def test_layout_plan_reproduces_sync_layout(tmp_path):
         assert np.array_equal(a.row_off.numpy(), pl["ro"])
         assert np.array_equal(a.k_index[: n * 32].to(torch.int32).numpy(), pl["ki"])
         assert a.content == pl["tgt"]
+
+
+# ── prefill from VRAM (PREFILL_VRAM) ───────────────────────────────────────
+def _pv_replanner(tmp_path, monkeypatch, full_experts=(1, 4)):
+    """Replanner whose delta tier holds every host block of `full_experts` (all three projections) plus a
+    partial expert 6 (one block) -- 6 must not count as fully promoted."""
+    monkeypatch.setenv("SGLANG_PRISM_REPLAN_PREFILL_VRAM", "1")
+    rp, tables, _ = base._replanner(tmp_path, gb_frac=2.0)
+    for l in range(L):
+        rp._pv_host[l] = np.zeros(E, bool)
+        rp._pv_keep[l] = torch.ones(E, dtype=torch.bool)
+        rp._pv_s[l] = torch.zeros(E, dtype=torch.bool)
+        rp._ktmask[l] = torch.zeros(E, dtype=torch.uint8)
+    job = tr.Job(seq=1, t_start=0.0)
+    for l in range(L):
+        for p in P:
+            blocks = [(e, b) for e in full_experts for b in np.nonzero(rp.base_tier[p][l, e] != 0)[0].tolist()]
+            blocks += [(6, int(np.nonzero(rp.base_tier[p][l, 6] != 0)[0][0]))]
+            blocks = sorted(blocks)
+            assert len(blocks) <= rp.cap[p]
+            job.target[(l, p)] = blocks
+            job.removes[(l, p)] = []
+            job.adds[(l, p)] = [(e, b, i) for i, (e, b) in enumerate(blocks)]
+    nst = {p: 0 for p in P}
+    for key in sorted(job.adds):
+        l, p = key
+        job.adds[key] = [(e, b, nst[p] + i) for i, (e, b, _) in enumerate(job.adds[key])]
+        nst[p] += len(job.adds[key])
+    job.staged = {p: (torch.zeros(max(nst[p], 1), tr.CODE_ROWS, N[p], dtype=torch.uint8),
+                      torch.zeros(max(nst[p], 1), 1, N[p], dtype=torch.uint8)) for p in P}
+    rp.apply_job(job)
+    rp._initialized = True                     # no load-time fill on the first prefill hook
+    return rp
+
+
+def _flow(**kw):
+    d = dict(masking=False, grouping=object(), graph_flow=False, hybrid=False, cpu_warm=False, cpu_cold=True,
+             cold_on_gpu=False)
+    d.update(kw)
+    return SimpleNamespace(**d)
+
+
+def test_prefill_set_fully_promoted_only(tmp_path, monkeypatch):
+    rp = _pv_replanner(tmp_path, monkeypatch)
+    for l in range(L):
+        S = rp._pv_host[l]
+        assert set(np.nonzero(S)[0].tolist()) == {1, 4}          # 6 is partial
+        assert torch.equal(rp._pv_s[l], torch.as_tensor(S)) and torch.equal(rp._pv_keep[l], torch.as_tensor(~S))
+
+
+def test_prefill_plan_groupings_and_kt_mask(tmp_path, monkeypatch):
+    rp = _pv_replanner(tmp_path, monkeypatch)
+    ids = torch.tensor([[1, 2], [4, 6], [0, 1], [3, 5]])
+    rp.on_prefill_start()                                        # zeroes the kt masks for the prefill
+    pv = rp.prefill_plan(0, ids, _flow())
+    assert pv is not None and pv["cold_g"] is None             # cold on the CPU: kt mask, no GPU grouping
+    assert rp._ktmask[0].tolist() == [0, 1, 0, 0, 1, 0, 0, 0]
+    def tiles(g):
+        to = g.tile_off.tolist()
+        return {e for e in range(E) if to[e + 1] > to[e]}
+    assert tiles(pv["delta_g"]) == {1, 4}
+    assert tiles(pv["warm_g"]) == {0, 2, 3, 5, 6}                # every routed expert except the promoted
+    assert torch.equal(pv["warm_g"].pair_off, pv["delta_g"].pair_off)
+    rp.turn_enabled = False
+    rp.on_prefill_end()                                          # decode copy back (zeros: KT_SKIP default
+    assert rp._ktmask[0].tolist() == [0] * E                     # mask was zero before the prefill)
+    pv2 = rp.prefill_plan(1, ids, _flow(cpu_cold=False, cold_on_gpu=True))
+    assert pv2["cold_g"] is pv2["warm_g"]                         # cold GPU view: same restricted grouping
+
+
+@pytest.mark.parametrize("why", ["hybrid", "cpu_warm", "masking", "no_grouping", "graph", "no_kt"])
+def test_prefill_plan_declines(tmp_path, monkeypatch, why):
+    rp = _pv_replanner(tmp_path, monkeypatch)
+    ids = torch.tensor([[1, 2]])
+    kw = {"hybrid": dict(hybrid=True), "cpu_warm": dict(cpu_warm=True), "masking": dict(masking=True),
+          "no_grouping": dict(grouping=None), "graph": dict(graph_flow=True), "no_kt": {}}[why]
+    if why == "no_kt":
+        rp._ktmask[0] = None
+    rp.on_prefill_start()
+    assert rp.prefill_plan(0, ids, _flow(**kw)) is None
+    if rp._ktmask[0] is not None:
+        assert rp._ktmask[0].sum() == 0                           # declined -> kt computes every expert
+
+
+def test_prefill_vram_off_by_default(tmp_path):
+    rp, _, _ = base._replanner(tmp_path)
+    assert rp.prefill_plan(0, torch.tensor([[1, 2]]), _flow()) is None
+
+
+def test_prefill_set_follows_apply(tmp_path, monkeypatch):
+    """An apply (e.g. between two prefill chunks) updates the set with the arena: demote expert 4."""
+    rp = _pv_replanner(tmp_path, monkeypatch)
+    job = tr.Job(seq=2, t_start=0.0)
+    for l in range(L):
+        for p in P:
+            cur = rp.arenas[l][p].content
+            job.target[(l, p)] = [eb for eb in cur if eb[0] != 4]
+            job.removes[(l, p)] = [eb for eb in cur if eb[0] == 4]
+            job.adds[(l, p)] = []
+    job.staged = {p: (torch.zeros(1, tr.CODE_ROWS, N[p], dtype=torch.uint8), torch.zeros(1, 1, N[p], dtype=torch.uint8))
+                  for p in P}
+    rp.apply_job(job)
+    for l in range(L):
+        assert set(np.nonzero(rp._pv_host[l])[0].tolist()) == {1}
+        assert rp._pv_s[l].tolist() == [e == 1 for e in range(E)]
+
+
+def test_executor_wiring_source():
+    import inspect
+    from sglang.srt.layers.moe.prism import executor as ex
+    src = inspect.getsource(ex.PrismExecutor.run_layer)
+    assert "prefill_plan" in src and "run_gateup_prefill" in src and "run_down_prefill" in src
+    for fn in (ex.PrismExecutor._run_gateup, ex.PrismExecutor._run_down):
+        s = inspect.getsource(fn)
+        assert "warm_grouping" in s and "torch.zeros" in s
+
+
+# ── async apply: VRAM-neutral landing, clean fallback ──────────────────────
+def test_async_landing_comes_out_of_the_delta_budget(tmp_path, monkeypatch):
+    rp0, _, _ = base._replanner(tmp_path)
+    monkeypatch.setenv("SGLANG_PRISM_REPLAN_ASYNC_APPLY", "1")
+    rp1, _, _ = base._replanner(tmp_path)                       # CPU device: setup falls back, logged
+    assert not rp1.opts.async_apply and "no CUDA device" in rp1.async_fallback
+    land = sum(max(1, rp1.cap[p] // tr.LANDING_DIV) * rp1.blk_bytes[p] for p in P) * L
+    arena0 = sum(rp0.cap[p] * rp0.blk_bytes[p] for p in P) * L
+    arena1 = sum(rp1.cap[p] * rp1.blk_bytes[p] for p in P) * L
+    assert arena1 <= arena0 and arena1 + land <= arena0 + max(rp0.blk_bytes.values()) * 3 * L
+
+
+def test_async_build_failure_falls_back_to_sync(tmp_path, monkeypatch):
+    rp, _, _ = base._replanner(tmp_path)
+    rp.apply_job(rp.start_job(sync=True, prior_only=True))
+    rp.recorder = _recorder(200, seed=9)
+    job = rp.start_job(sync=True)
+    rp.opts.async_apply = True                                  # pretend the setup succeeded
+    def boom(job_, l):
+        raise RuntimeError("CUDA out of memory (simulated)")
+    monkeypatch.setattr(rp, "_build_layer", boom)
+    rp._job = job; rp._initialized = True
+    rp.on_decode_step()                                         # async build fails -> fallback, job kept
+    assert rp.enabled and rp._job is job and not rp.opts.async_apply and "simulated" in rp.async_fallback
+    for _ in range(50):
+        if rp._job is None:
+            break
+        rp.on_decode_step()                                     # finished by the default apply
+    assert rp._job is None and rp.enabled and rp.stats[-1]["adds"] > 0
+    for (l, p), tgt in job.target.items():
+        assert rp.arenas[l][p].content == tgt
