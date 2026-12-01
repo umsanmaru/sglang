@@ -35,6 +35,25 @@ thread, started at the end of a prefill forward (the turn's prefill).  It is app
 decode CUDA-graph replay (never during prefill): stream sync, H2D of the added blocks, per-layer
 compaction of the delta arena (device-to-device), row_off / k_index rewrite, table poison / restore.
 All device buffers keep their addresses, so captured graphs stay valid.
+
+Overhead controls (all env-gated, default off = the behaviour above; see ReplanOpts)
+-----------------------------------------------------------------------------------
+* SGLANG_PRISM_REPLAN_STAGE_LIGHT=1: the staging thread uses no torch CPU kernels (whose OpenMP team
+  of up to 4 threads competed with the scheduler, kt's job-distributor thread and the tokenizer on the
+  4 CPUs the server is pinned to: decode ran ~17x slower while job 2 read the cold checkpoint).  It
+  reads each expert tensor with one pread (kernel readahead, POSIX_FADV_WILLNEED for the next ones),
+  gathers the block columns with numpy, and writes into one pinned staging buffer allocated at load.
+  SGLANG_PRISM_REPLAN_STAGE_CPUS / _STAGE_NICE pin / deprioritize that thread.
+* SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS=N: no job while fewer than N decode tokens arrived since the
+  last one (a 3-token warm-up request starts nothing); the routing evidence carries over.
+* SGLANG_PRISM_REPLAN_FILL_AT_LOAD=1: the prior-only load-time fill runs when the last layer registers.
+* SGLANG_PRISM_REPLAN_ASYNC_APPLY=1: a layer's new arena content is built in a scratch buffer on a side
+  stream (H2D of the staged blocks + D2D of the kept ones), overlapping a decode step; at the next step
+  boundary the flip (scratch -> arena copy, row_off / k_index, score-table poison / restore) is enqueued
+  on the decode stream after an event wait.  No device-wide sync; the host waits only for the previous
+  step (an event) when it must write kt's host-side score tables.
+* SGLANG_PRISM_REPLAN_GATE=skip|shrink: a job runs (or keeps only the regions) whose predicted gain,
+  planner objective delta x expected decode tokens, covers the measured apply cost.
 """
 
 from __future__ import annotations
@@ -56,6 +75,71 @@ PROJS = ("gate", "up", "down")
 BLK = 32
 CODE_ROWS = BLK // 2      # mxfp4 codes rows per block (two k per byte row)
 THR_FLOOR = 1e-18         # kt threshold floor (see register_layer)
+
+# Measured apply cost (s per job = fix + per_gb * GB of H2D) for the gate.  Sync apply: a least-squares
+# fit of apply_s on h2d_bytes over the 137 jobs of the clean final5 flask runs 3-6 gives 0.40 s + 0.22 s/GB;
+# a per-turn regression of decode time on apply steps puts the real decode cost 15% higher (79 ms per apply
+# step vs 69 ms of logged apply_s), hence 0.46 + 0.25.  Async apply: not measured yet (phase B); the
+# estimate is 43 flips x ~1 ms of host work + the H2D sharing PCIe with the decode's warm reads
+# (1 GB at ~25 GB/s).  Override with SGLANG_PRISM_REPLAN_APPLY_COST="fix_s,per_gb".
+APPLY_COST_SYNC = (0.46, 0.25)
+APPLY_COST_ASYNC = (0.05, 0.05)
+
+
+def parse_cpus(spec: Optional[str]):
+    """'92-93,95' -> {92, 93, 95}; empty / None -> None."""
+    if not spec:
+        return None
+    out = set()
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out or None
+
+
+@dataclass
+class ReplanOpts:
+    """Overhead controls of the turn re-plan (module docstring).  Every default keeps the old behaviour."""
+    stage_light: bool = False
+    stage_cpus: Optional[set] = None
+    stage_nice: int = 0
+    min_decode_tokens: int = 0
+    fill_at_load: bool = False
+    async_apply: bool = False
+    gate: str = "off"                      # off | skip | shrink
+    apply_cost: tuple = APPLY_COST_SYNC
+    horizon: str = "session"               # session: max(EMA tokens between jobs, decode tokens so far) | next
+    horizon_init: float = 200.0            # decode tokens between jobs, mean of the final5 flask logs (~6800/34)
+    backoff: bool = False
+
+    @classmethod
+    def from_env(cls, env=None):
+        env = os.environ if env is None else env
+        g = lambda k, d="": env.get(f"SGLANG_PRISM_REPLAN_{k}", d)
+        async_apply = g("ASYNC_APPLY", "0") == "1"
+        cost = g("APPLY_COST")
+        if cost:
+            fix, per_gb = (float(x) for x in cost.split(","))
+        else:
+            fix, per_gb = APPLY_COST_ASYNC if async_apply else APPLY_COST_SYNC
+        gate = g("GATE", "off") or "off"
+        if gate not in ("off", "skip", "shrink"):
+            raise ValueError(f"SGLANG_PRISM_REPLAN_GATE={gate!r}: expected off, skip or shrink")
+        horizon = g("GATE_HORIZON", "session") or "session"
+        if horizon not in ("session", "next"):
+            raise ValueError(f"SGLANG_PRISM_REPLAN_GATE_HORIZON={horizon!r}: expected session or next")
+        return cls(stage_light=g("STAGE_LIGHT", "0") == "1", stage_cpus=parse_cpus(g("STAGE_CPUS")),
+                   stage_nice=int(g("STAGE_NICE", "0") or 0),
+                   min_decode_tokens=int(g("MIN_DECODE_TOKENS", "0") or 0),
+                   fill_at_load=g("FILL_AT_LOAD", "0") == "1", async_apply=async_apply, gate=gate,
+                   apply_cost=(fix, per_gb), horizon=horizon,
+                   horizon_init=float(g("GATE_HORIZON_INIT", "200") or 200), backoff=g("BACKOFF", "0") == "1")
 
 
 # ── solver (Jun's v4 objective, incremental) ─────────────────────────────────
@@ -104,8 +188,37 @@ class IncSolver:
         idx[self.reg[c[first]]] = c[first]
         return idx
 
+    def scale(self, f_new: np.ndarray, f_floor: float = 3.052e-05) -> np.ndarray:
+        """[R] per-region factor f_new / f_wiki of the objective (same floor as solve)."""
+        return np.maximum(f_new[self.rl, self.re], f_floor) / self.f_old[self.rl, self.re]
+
+    def _curves(self):
+        """Per region, lat as a function of hot rows: min lat over the region's configs with hh <= h
+        (prefix minimum in hh order).  Built once, lazily (the gate is the only user)."""
+        c = getattr(self, "_curve", None)
+        if c is not None:
+            return c
+        o = np.lexsort((self.hh, self.reg))
+        r_s, h_s, l_s = self.reg[o], self.hh[o], self.lat[o].copy()
+        pos = np.arange(r_s.size) - self.start[r_s]
+        for k in range(1, int(pos.max(initial=0)) + 1):
+            m = np.nonzero(pos == k)[0]
+            l_s[m] = np.minimum(l_s[m], l_s[m - 1])
+        span = int(self.hh.max(initial=0)) + 1
+        self._curve = (r_s * span + h_s, r_s, l_s, self.lat[o][self.start], span)
+        return self._curve
+
+    def region_lat(self, hot_rows: np.ndarray, s: np.ndarray) -> np.ndarray:
+        """[R] objective (ns per token) of each region holding `hot_rows` hot rows, routing scaled by s.
+        Below the region's smallest config: that config's lat (the base never holds fewer hot rows)."""
+        key, r_s, l_s, l_min, span = self._curves()
+        R = np.arange(self.R)
+        j = np.searchsorted(key, R * span + np.minimum(hot_rows, span - 1), side="right") - 1
+        ok = (j >= 0) & (r_s[np.maximum(j, 0)] == R)
+        return np.where(ok, l_s[np.maximum(j, 0)], l_min) * s
+
     def solve(self, f_new: np.ndarray, f_floor: float = 3.052e-05, iters: int = 50):
-        s = np.maximum(f_new[self.rl, self.re], f_floor) / self.f_old[self.rl, self.re]
+        s = self.scale(f_new, f_floor)
         lat = self.lat * s[self.reg]
         lo, hi = 0.0, 1.0
         while self.pers[self._pick(lat, hi)].sum() > self.budget:
@@ -156,18 +269,77 @@ class BlockReader:
         self._mm, self._hdr = {}, {}
         self._mmap, self._struct, self._os = mmap, struct, os
 
-    def _tensor(self, name):
-        fn = self.r.weight_map[name]
-        if fn not in self._mm:
-            path = self._os.path.join(self.r.dir, fn)
-            with open(path, "rb") as fh:
+    def _header(self, fn):
+        if fn not in self._hdr:
+            with open(self._os.path.join(self.r.dir, fn), "rb") as fh:
                 n = self._struct.unpack("<Q", fh.read(8))[0]
                 self._hdr[fn] = (8 + n, json.loads(fh.read(n)))
+        return self._hdr[fn]
+
+    def _tensor(self, name, mmap=True):
+        fn = self.r.weight_map[name]
+        base, hdr = self._header(fn)
+        if mmap and fn not in self._mm:
+            with open(self._os.path.join(self.r.dir, fn), "rb") as fh:
                 self._mm[fn] = self._mmap.mmap(fh.fileno(), 0, access=self._mmap.ACCESS_READ)
-        base, hdr = self._hdr[fn]
         meta = hdr[name]
         a, b = meta["data_offsets"]
         return meta, base + a, b - a
+
+    # ── light path (SGLANG_PRISM_REPLAN_STAGE_LIGHT): pread + numpy, one thread, no torch CPU kernels ──
+    def _fd(self, name):
+        fn = self.r.weight_map[name]
+        fds = self.__dict__.setdefault("_fds", {})
+        if fn not in fds:
+            fds[fn] = self._os.open(self._os.path.join(self.r.dir, fn), self._os.O_RDONLY)
+        return fds[fn]
+
+    def _pread(self, name, slot):
+        """Whole tensor `name` -> a reused numpy bounce buffer (os.preadv releases the GIL; one sequential
+        read per tensor instead of page faults spread over the mapping)."""
+        meta, off, n = self._tensor(name, mmap=False)
+        bufs = self.__dict__.setdefault("_bounce", {})
+        buf = bufs.get(slot)
+        if buf is None or buf.size < n:
+            buf = bufs[slot] = np.empty(max(n, 1 << 20), np.uint8)
+        fd, got = self._fd(name), 0
+        mv = memoryview(buf)
+        while got < n:
+            k = self._os.preadv(fd, [mv[got:n]], off + got)
+            if k <= 0:
+                raise OSError(f"short read of {name}: {got}/{n} bytes")
+            got += k
+        return meta, buf[:n]
+
+    def prefetch(self, layer: int, e: int, p: str) -> None:
+        """POSIX_FADV_WILLNEED on the codes tensor of (layer, e, p): async kernel readahead."""
+        from sglang.srt.layers.moe.prism.checkpoint_reader import _CKPT_W
+
+        name = self.r.name_fmt.format(l=layer, e=e, w=_CKPT_W[p], kind="weight")
+        try:
+            _, off, n = self._tensor(name, mmap=False)
+            self._os.posix_fadvise(self._fd(name), off, n, self._os.POSIX_FADV_WILLNEED)
+        except (OSError, AttributeError, KeyError):
+            pass
+
+    def blocks_np(self, layer: int, e: int, p: str, blks):
+        """Same bytes as blocks(), as numpy arrays: codes [nb, 16, N] u8, scales [nb, 1, N] u8, or None if the
+        scales are not byte-coded (old fp32 exports: the caller falls back to blocks())."""
+        from sglang.srt.layers.moe.prism.checkpoint_reader import _CKPT_W
+
+        nf = self.r.name_fmt
+        sn = nf.format(l=layer, e=e, w=_CKPT_W[p], kind="scale")
+        sm, sb = self._pread(sn, "scale")
+        if sm["dtype"] not in ("F8_E8M0", "U8", "I8"):
+            return None
+        Ns, K32 = sm["shape"]
+        scales = sb.reshape(Ns, K32)
+        wm, wb = self._pread(nf.format(l=layer, e=e, w=_CKPT_W[p], kind="weight"), "codes")
+        N, K2 = wm["shape"]
+        b = np.asarray(blks, np.int64)
+        c = wb.reshape(N, K2 // CODE_ROWS, CODE_ROWS)[:, b, :].transpose(1, 2, 0)    # [nb, 16, N]
+        sc = scales[:, b].T[:, None, :]                                              # [nb, 1, N]
+        return c, sc
 
     def _raw(self, name):
         meta, off, n = self._tensor(name)
@@ -233,6 +405,8 @@ class Job:
     stage_s: float = 0.0
     pred_lat_us: float = 0.0
     error: Optional[str] = None
+    gate: Optional[dict] = None                    # benefit gate decision (SGLANG_PRISM_REPLAN_GATE)
+    skipped: bool = False                          # gated out: nothing to apply
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -313,6 +487,36 @@ class TurnReplanner:
         self._scratch = {p: (torch.empty(self.cap[p] * CODE_ROWS, self.N[p], dtype=torch.uint8, device=self.device),
                              torch.empty(self.cap[p], self.N[p], dtype=torch.uint8, device=self.device))
                          for p in PROJS}
+        # ── overhead controls (ReplanOpts; all off by default) ──
+        self.opts = ReplanOpts.from_env()
+        self._rid = np.zeros((self.L, self.E, 3), np.int64)       # region id of (layer, expert, proj)
+        self._rid[self.solver.rl, self.solver.re, self.solver.rp] = np.arange(self.solver.R)
+        self._base_hot = bh
+        self._min_tokens_now = self.opts.min_decode_tokens
+        self._last_job_dtok = 0.0
+        self._tok_ema = float(self.opts.horizon_init)
+        self._last_job_start_tok = None
+        self.n_deferred = 0
+        self._stage_buf = None             # persistent pinned staging (light mode)
+        self._stage_free = None            # event: the last job's H2D reads of the staging are done
+        cuda = self.device.type == "cuda"
+        if self.opts.stage_light:
+            slack = 3 * (max(blk_bytes.values()) + 64) + 6 * 64
+            self._stage_buf = torch.empty(int(self.max_job_bytes) + slack, dtype=torch.uint8, pin_memory=cuda)
+        self._side = None
+        self._landing = None
+        self._last_flip_ev = None
+        self._warm_orig: dict = {}
+        if self.opts.async_apply:
+            if not cuda:
+                raise ValueError("SGLANG_PRISM_REPLAN_ASYNC_APPLY needs a CUDA device")
+            self._side = torch.cuda.Stream(device=self.device)
+            # H2D landing of one layer's staged blocks (<= cap per projection), allocated once
+            self._landing = {p: (torch.empty(self.cap[p], CODE_ROWS, self.N[p], dtype=torch.uint8, device=self.device),
+                                 torch.empty(self.cap[p], 1, self.N[p], dtype=torch.uint8, device=self.device))
+                             for p in PROJS}
+        if self.opts != ReplanOpts():
+            logger.info("[prism] turn re-plan overhead controls: %s", self.opts)
         logger.info("[prism] turn re-plan: delta tier %.2f GB, cap blocks/layer gate %d up %d down %d, n0 %g",
                     budget_bytes / 1e9, self.cap["gate"], self.cap["up"], self.cap["down"], self.n0)
 
@@ -418,6 +622,15 @@ class TurnReplanner:
             n = cold_backend.replan_thr_floor(layer, THR_FLOOR)
             if n:
                 logger.info("[prism] turn re-plan: L%d kt threshold floor applied to %d entries", layer, n)
+        if self.opts.async_apply:
+            # original warm score weights on the host: the async flip restores them without a D2H read
+            for p in PROJS:
+                if wa[p] is not None:
+                    self._warm_orig[(layer, p)] = wa[p].detach().cpu().numpy().copy()
+        if self.opts.fill_at_load and self.enabled and not self._initialized and len(self.arenas) >= self.L:
+            # every layer is registered: do the prior-only fill now (load time) instead of on the first request
+            logger.info("[prism] turn re-plan: load-time fill at registration of the last layer")
+            self._initial_fill()
 
     # ── step path ─────────────────────────────────────────────────────────────
     def decode_tiers(self, layer, tiers, ids):
@@ -505,13 +718,130 @@ class TurnReplanner:
             target[key] = sorted(newset); adds[key] = sorted(A); removes[key] = sorted(R)
         return target, adds, removes
 
-    def start_job(self, sync: bool = False, prior_only: bool = False) -> Job:
-        self._seq += 1
-        job = Job(seq=self._seq, t_start=time.perf_counter())
+    # ── benefit gate (SGLANG_PRISM_REPLAN_GATE) ───────────────────────────────
+    def hot_rows_of(self, content: dict) -> np.ndarray:
+        """[R] hot rows per region: base hot rows + 32 per delta-tier block of that region."""
+        h = self._base_hot.copy()
+        for (l, p), lst in content.items():
+            if lst:
+                es = np.fromiter((e for e, _ in lst), np.int64, len(lst))
+                np.add.at(h, self._rid[l, es, PROJS.index(p)], BLK)
+        return h
+
+    def gate_horizon(self, d_tok: float) -> float:
+        """Expected decode tokens the job's placement serves: 'next' = EMA of decode tokens between jobs;
+        'session' = max(that, decode tokens so far) (a session that has run t tokens is expected to run
+        about t more; the moved blocks stay until a later plan evicts them)."""
+        t = self._tok_ema
+        return t if self.opts.horizon == "next" else max(t, d_tok)
+
+    def apply_gate(self, job, f, cur, desired, target, adds, removes, d_tok):
+        """Decide whether (or which part of) a job is worth its migration.  benefit = objective delta
+        (ns/token, region curves of the planner's own objective) x horizon tokens; cost = fix + per_gb * GB.
+        skip: all or nothing.  shrink: keep the adds of the regions whose own benefit covers their bytes,
+        then the job as a whole must still pay the fixed cost.  Returns (target, adds, removes)."""
+        s = self.solver.scale(f)
+        lat_cur = self.solver.region_lat(self.hot_rows_of(cur), s)
+        lat_tgt = self.solver.region_lat(self.hot_rows_of(target), s)
+        horizon = self.gate_horizon(d_tok)
+        fix, per_gb = self.opts.apply_cost
+        nbytes = sum(len(v) * self.blk_bytes[k[1]] for k, v in adds.items())
+        gain_ns = float((lat_cur - lat_tgt).sum())
+        info = {"mode": self.opts.gate, "gain_us_per_tok": round(gain_ns / 1e3, 2), "horizon_tok": round(horizon, 1),
+                "benefit_s": round(gain_ns * 1e-9 * horizon, 4),
+                "cost_s": round(fix + per_gb * nbytes / 2 ** 30, 4), "bytes_in": int(nbytes)}
+        if self.opts.gate == "shrink" and nbytes:
+            g_r = lat_cur - lat_tgt
+            by_r = np.zeros(self.solver.R)
+            for (l, p), lst in adds.items():
+                if lst:
+                    es = np.fromiter((e for e, _ in lst), np.int64, len(lst))
+                    np.add.at(by_r, self._rid[l, es, PROJS.index(p)], self.blk_bytes[p])
+            ok = g_r * 1e-9 * horizon >= per_gb * by_r / 2 ** 30
+            keep = {k: [eb for eb in v if ok[self._rid[k[0], eb[0], PROJS.index(k[1])]]] for k, v in adds.items()}
+            if sum(len(v) for v in keep.values()) < sum(len(v) for v in adds.values()):
+                adds = keep
+                target, removes = {}, {}
+                for key, D in desired.items():
+                    l, p = key
+                    C = set(cur.get(key, [])); A = adds.get(key, [])
+                    need = len(C) + len(A) - self.cap[p]
+                    R_ = []
+                    if need > 0:
+                        vals = self._last_vals[p]
+                        R_ = sorted(C - set(D), key=lambda eb: float(vals[l, eb[0], eb[1]]))[:need]
+                    target[key] = sorted((C - set(R_)) | set(A)); adds[key] = sorted(A); removes[key] = sorted(R_)
+                lat_tgt = self.solver.region_lat(self.hot_rows_of(target), s)
+                gain_ns = float((lat_cur - lat_tgt).sum())
+                nbytes = sum(len(v) * self.blk_bytes[k[1]] for k, v in adds.items())
+                info.update(shrunk=True, gain_us_per_tok=round(gain_ns / 1e3, 2), bytes_in=int(nbytes),
+                            benefit_s=round(gain_ns * 1e-9 * horizon, 4), cost_s=round(fix + per_gb * nbytes / 2 ** 30, 4))
+        run = nbytes > 0 and gain_ns * 1e-9 * horizon >= fix + per_gb * nbytes / 2 ** 30
+        info["run"] = bool(run)
+        job.gate = info
+        if not run:
+            job.skipped = True
+            target = {k: list(cur.get(k, [])) for k in desired}
+            adds = {k: [] for k in desired}
+            removes = {k: [] for k in desired}
+        return target, adds, removes
+
+    def _thread_setup(self):
+        """Staging thread placement (SGLANG_PRISM_REPLAN_STAGE_CPUS / _STAGE_NICE); only ever this thread."""
+        if self.opts.stage_cpus:
+            try:
+                os.sched_setaffinity(0, self.opts.stage_cpus)
+            except (OSError, AttributeError) as err:
+                logger.warning("[prism] turn re-plan: staging affinity %s failed: %s", self.opts.stage_cpus, err)
+        if self.opts.stage_nice:
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), int(self.opts.stage_nice))
+            except (OSError, AttributeError) as err:
+                logger.warning("[prism] turn re-plan: staging nice %d failed: %s", self.opts.stage_nice, err)
+
+    def _staging_views(self, nstage, light):
+        """{p: (codes [n,16,N], scales [n,1,N])} pinned: views of the persistent buffer (light) or new tensors."""
+        pin = self.device.type == "cuda"
+        out = {}
+        if light:
+            buf, off = self._stage_buf, 0
+            for p in PROJS:
+                n = max(nstage[p], 1)
+                nc, ns = n * CODE_ROWS * self.N[p], n * self.N[p]
+                c = buf[off: off + nc].view(n, CODE_ROWS, self.N[p]); off = (off + nc + 63) // 64 * 64
+                s = buf[off: off + ns].view(n, 1, self.N[p]); off = (off + ns + 63) // 64 * 64
+                out[p] = (c, s)
+            return out
+        for p in PROJS:
+            n = nstage[p]
+            out[p] = (torch.empty(max(n, 1), CODE_ROWS, self.N[p], dtype=torch.uint8, pin_memory=pin),
+                      torch.empty(max(n, 1), 1, self.N[p], dtype=torch.uint8, pin_memory=pin))
+        return out
+
+    def _stage_need(self, nstage) -> int:
+        return sum((max(nstage[p], 1) * CODE_ROWS * self.N[p] + 63) // 64 * 64 +
+                   (max(nstage[p], 1) * self.N[p] + 63) // 64 * 64 for p in PROJS)
+
+    def start_job(self, sync: bool = False, prior_only: bool = False) -> Optional[Job]:
+        """Solve + diff + stage on a CPU thread (sync: on the caller).  Returns None when the evidence
+        gate (SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS) defers the solve to a later turn."""
         if prior_only or self.recorder is None:
-            dc = np.zeros((self.L, self.E)); pc = np.zeros((self.L, self.E))
+            dc = np.zeros((self.L, self.E)); pc_cum = None
         else:
             dc, pc_cum = self._counts()
+            if self._min_tokens_now > 0:
+                d_new = dc[0].sum() / self.top_k - self._last_job_dtok
+                if d_new < self._min_tokens_now:
+                    # too little new routing evidence (e.g. the 3-token warm-up request): no job; the decode and
+                    # prefill counts keep accumulating into the next one (_last_prefill is left as is)
+                    self.n_deferred += 1
+                    logger.info("[prism] turn re-plan deferred: %d new decode tokens < %d", int(d_new), self._min_tokens_now)
+                    return None
+        self._seq += 1
+        job = Job(seq=self._seq, t_start=time.perf_counter())
+        if pc_cum is None:
+            pc = np.zeros((self.L, self.E))
+        else:
             # past decode (all turns) + this turn's prefill only (the prefill counters are cumulative)
             last = self._last_prefill if self._last_prefill is not None else np.zeros_like(pc_cum)
             pc = np.maximum(pc_cum - last, 0)
@@ -519,17 +849,28 @@ class TurnReplanner:
         d_tok = dc[0].sum() / self.top_k
         p_tok = pc[0].sum() / self.top_k
         job.tokens = int(d_tok)
+        if not prior_only:
+            if self._last_job_start_tok is not None and d_tok > self._last_job_start_tok:
+                self._tok_ema = 0.5 * self._tok_ema + 0.5 * (d_tok - self._last_job_start_tok)
+            self._last_job_start_tok = d_tok
+            self._last_job_dtok = d_tok
         cur = {key: list(a.content) for key, a in
                (((l, p), self.arenas[l][p]) for l in self.arenas for p in PROJS)}
         max_bytes = None if prior_only else self.max_job_bytes
+        in_thread = not sync
 
         def work():
             try:
+                if in_thread:
+                    self._thread_setup()
                 t0 = time.perf_counter()
                 f = estimate_freq(self.prior, self.n0, dc, d_tok, pc, p_tok, self.top_k, w_prefill=self.w_prefill)
                 desired, lat, vals = self.plan_target(f)
+                self._last_vals = vals
                 job.pred_lat_us = lat / 1e3
                 target, adds, removes = self.diff_capped(desired, cur, vals, max_bytes)
+                if self.opts.gate != "off" and not prior_only:
+                    target, adds, removes = self.apply_gate(job, f, cur, desired, target, adds, removes, d_tok)
                 job.pending_bytes = int(sum(len(set(D) - set(target[k])) * self.blk_bytes[k[1]]
                                             for k, D in desired.items()))
                 job.target, job.removes = target, removes
@@ -540,38 +881,17 @@ class TurnReplanner:
                     nstage[p] += len(adds[key])
                 job.solve_s = time.perf_counter() - t0
                 t1 = time.perf_counter()
-                pin = self.device.type == "cuda"
-                for p in PROJS:
-                    n = nstage[p]
-                    job.staged[p] = (torch.empty(max(n, 1), CODE_ROWS, self.N[p], dtype=torch.uint8, pin_memory=pin),
-                                     torch.empty(max(n, 1), 1, self.N[p], dtype=torch.uint8, pin_memory=pin))
-                for (l, p), lst in job.adds.items():
-                    ws = self._warm_store.get(l, {}).get(p)
-                    if ws is not None and lst:
-                        # warm rows already sit in pinned host memory in the GPU format: one gather per key
-                        wrows = self._rowmap.get((l, p, 1))
-                        arr = np.array(lst, np.int64)
-                        sel = (self.base_tier[p][l, arr[:, 0], arr[:, 1]] == 1)
-                        if wrows is not None:
-                            sel &= wrows[arr[:, 0], arr[:, 1]] >= 0
-                        if sel.any():
-                            blk = torch.as_tensor(wrows[arr[sel, 0], arr[sel, 1]] // BLK)
-                            js = torch.as_tensor(arr[sel, 2])
-                            job.staged[p][0][js] = ws[0].view(-1, CODE_ROWS, ws[0].shape[1])[blk]
-                            job.staged[p][1][js] = ws[1].view(-1, 1, ws[1].shape[1])[blk]
-                            job.n_from_warm += int(sel.sum())
-                        lst = [t for t, s_ in zip(lst, sel) if not s_]
-                    by_e = {}
-                    for e, b, j in lst:
-                        by_e.setdefault(e, []).append((b, j))
-                    for e, bj in by_e.items():
-                        while self._in_prefill:      # never compete with a prefill for host memory / the GIL
-                            time.sleep(0.002)
-                        c, s = self.reader.blocks(l, e, p, [b for b, _ in bj])
-                        js = torch.as_tensor([j for _, j in bj])
-                        job.staged[p][0][js] = c
-                        job.staged[p][1][js] = s
+                light = (self.opts.stage_light and not prior_only and self._stage_buf is not None
+                         and self._stage_need(nstage) <= self._stage_buf.numel())
+                if light and self._stage_free is not None:
+                    self._stage_free.synchronize()     # the previous job's H2D reads of the buffer are done
+                job.staged = self._staging_views(nstage, light)
+                if light:
+                    self._stage_light(job)
+                else:
+                    self._stage_torch(job)
                 job.stage_s = time.perf_counter() - t1
+                job.stage_mode = "light" if light else "torch"
             except Exception as err:  # a re-plan fault must never take the server down
                 job.error = repr(err)
                 logger.exception("[prism] turn re-plan job %d failed", job.seq)
@@ -585,6 +905,83 @@ class TurnReplanner:
             self._thread = threading.Thread(target=work, name=f"prism-replan-{job.seq}", daemon=True)
             self._thread.start()
         return job
+
+    def _warm_part(self, l, p, lst):
+        """Split adds of (l, p) into warm-store hits (sel mask, warm block index) and the rest."""
+        wrows = self._rowmap.get((l, p, 1))
+        arr = np.array(lst, np.int64)
+        sel = (self.base_tier[p][l, arr[:, 0], arr[:, 1]] == 1)
+        if wrows is not None:
+            sel &= wrows[arr[:, 0], arr[:, 1]] >= 0
+        blk = wrows[arr[sel, 0], arr[sel, 1]] // BLK if (wrows is not None and sel.any()) else np.zeros(0, np.int64)
+        return arr, sel, blk
+
+    def _stage_torch(self, job):
+        """Original staging: torch index ops (warm store) + BlockReader.blocks (mmap + torch)."""
+        for (l, p), lst in job.adds.items():
+            ws = self._warm_store.get(l, {}).get(p)
+            if ws is not None and lst:
+                # warm rows already sit in pinned host memory in the GPU format: one gather per key
+                arr, sel, blk = self._warm_part(l, p, lst)
+                if sel.any():
+                    js = torch.as_tensor(arr[sel, 2])
+                    bt = torch.as_tensor(blk)
+                    job.staged[p][0][js] = ws[0].view(-1, CODE_ROWS, ws[0].shape[1])[bt]
+                    job.staged[p][1][js] = ws[1].view(-1, 1, ws[1].shape[1])[bt]
+                    job.n_from_warm += int(sel.sum())
+                lst = [t for t, s_ in zip(lst, sel) if not s_]
+            by_e = {}
+            for e, b, j in lst:
+                by_e.setdefault(e, []).append((b, j))
+            for e, bj in by_e.items():
+                while self._in_prefill:      # never compete with a prefill for host memory / the GIL
+                    time.sleep(0.002)
+                c, s = self.reader.blocks(l, e, p, [b for b, _ in bj])
+                js = torch.as_tensor([j for _, j in bj])
+                job.staged[p][0][js] = c
+                job.staged[p][1][js] = s
+
+    def _stage_light(self, job):
+        """Light staging: numpy only (single thread, GIL released in the copies), checkpoint tensors read
+        with one pread each, kernel readahead requested for the rest of the key before reading."""
+        reader = self.reader
+        for (l, p), lst in job.adds.items():
+            if not lst:
+                continue
+            dst_c, dst_s = job.staged[p][0].numpy(), job.staged[p][1].numpy()
+            ws = self._warm_store.get(l, {}).get(p)
+            if ws is not None:
+                arr, sel, blk = self._warm_part(l, p, lst)
+                if sel.any():
+                    wc, wsc = ws[0].numpy(), ws[1].numpy()
+                    js = arr[sel, 2]
+                    dst_c[js] = wc.reshape(-1, CODE_ROWS, wc.shape[1])[blk]
+                    dst_s[js] = wsc.reshape(-1, 1, wsc.shape[1])[blk]
+                    job.n_from_warm += int(sel.sum())
+                lst = [t for t, s_ in zip(lst, sel) if not s_]
+            by_e = {}
+            for e, b, j in lst:
+                by_e.setdefault(e, []).append((b, j))
+            if hasattr(reader, "prefetch"):
+                for e in by_e:
+                    reader.prefetch(l, e, p)
+            for e, bj in by_e.items():
+                while self._in_prefill:
+                    time.sleep(0.002)
+                bl = [b for b, _ in bj]
+                js = np.array([j for _, j in bj], np.int64)
+                got = reader.blocks_np(l, e, p, bl) if hasattr(reader, "blocks_np") else None
+                if got is None:                      # reader without a numpy path / non-byte scales
+                    c, s = reader.blocks(l, e, p, bl)
+                    c, s = c.numpy(), s.numpy()
+                else:
+                    c, s = got
+                if js.size and js[-1] - js[0] == js.size - 1 and np.all(np.diff(js) == 1):
+                    dst_c[js[0]: js[-1] + 1] = c
+                    dst_s[js[0]: js[-1] + 1] = s
+                else:
+                    dst_c[js] = c
+                    dst_s[js] = s
 
     # ── static-tier row maps (built once per layer) ────────────────────────────
     def _block_rows(self, l, p, tier):
@@ -672,14 +1069,16 @@ class TurnReplanner:
         s = self._block_rows(l, p, tier)[e, b]
         return tier, (None if s < 0 else s + np.arange(BLK))
 
-    def _apply_key(self, job, l, p):
+    def layout_plan(self, job, l, p):
+        """Index plan of one (layer, proj) switch, shared by the sync and the async apply.  None if the key
+        has nothing to do.  dst_old <- src_old: kept blocks (arena slot -> new slot); dst_new <- jn: staged
+        blocks (staging index -> new slot); ro / ki: the new row_off / k_index."""
         a = self.arenas[l][p]
         tgt = job.target[(l, p)]
         adds, rems = job.adds.get((l, p), []), job.removes.get((l, p), [])
         if not adds and not rems:
-            return 0, 0
+            return None
         nbk = self.K[p] // BLK
-        self._restore_batch(l, p, rems)
         old = np.array([e * nbk + b for e, b in a.content], np.int64)
         tg = np.array([e * nbk + b for e, b in tgt], np.int64)
         ad = np.array([e * nbk + b for e, b, _ in adds], np.int64)
@@ -689,35 +1088,215 @@ class TurnReplanner:
         src_old = old_order[np.searchsorted(old[old_order], tg[in_old])] if in_old.any() else np.zeros(0, np.int64)
         dst_old = np.nonzero(in_old)[0]
         dst_new = np.nonzero(~in_old)[0]
+        jn = np.zeros(0, np.int64)
+        if dst_new.size:
+            ad_order = np.argsort(ad)
+            jn = aj[ad_order[np.searchsorted(ad[ad_order], tg[dst_new])]]
+        n = len(tgt)
+        cnt = np.bincount(tg // nbk, minlength=self.E) * BLK if n else np.zeros(self.E, np.int64)
+        ro = np.zeros(self.E + 1, np.int32); ro[1:] = np.cumsum(cnt)
+        ki = ((tg % nbk)[:, None] * BLK + np.arange(BLK)[None]).reshape(-1).astype(np.int32) if n else np.zeros(0, np.int32)
+        return dict(n=n, tgt=list(tgt), adds=[(e, b) for e, b, _ in adds], rems=list(rems), src_old=src_old,
+                    dst_old=dst_old, dst_new=dst_new, jn=jn, ro=ro, ki=ki)
+
+    def _apply_key(self, job, l, p):
+        pl = self.layout_plan(job, l, p)
+        if pl is None:
+            return 0, 0
+        a = self.arenas[l][p]
+        self._restore_batch(l, p, pl["rems"])
         sc_codes, sc_scales = self._scratch[p]
         cv = sc_codes.view(a.cap, CODE_ROWS, a.n); sv = sc_scales.view(a.cap, 1, a.n)
         ac = a.codes.view(a.cap, CODE_ROWS, a.n); asv = a.scales.view(a.cap, 1, a.n)
         dev = self.device
-        if dst_old.size:
-            so = torch.as_tensor(src_old, device=dev); do = torch.as_tensor(dst_old, device=dev)
+        if pl["dst_old"].size:
+            so = torch.as_tensor(pl["src_old"], device=dev); do = torch.as_tensor(pl["dst_old"], device=dev)
             cv[do] = ac[so]; sv[do] = asv[so]
-        if dst_new.size:
-            ad_order = np.argsort(ad)
-            jn = aj[ad_order[np.searchsorted(ad[ad_order], tg[dst_new])]]
+        if pl["dst_new"].size:
+            jn = pl["jn"]
             j0, j1 = int(jn.min()), int(jn.max()) + 1    # one contiguous slice of the pinned staging
             cuda = dev.type == "cuda"
             c_dev = job.staged[p][0][j0:j1].to(dev, non_blocking=cuda)
             s_dev = job.staged[p][1][j0:j1].to(dev, non_blocking=cuda)
-            sn = torch.as_tensor(jn - j0, device=dev); dn = torch.as_tensor(dst_new, device=dev)
+            sn = torch.as_tensor(jn - j0, device=dev); dn = torch.as_tensor(pl["dst_new"], device=dev)
             cv[dn] = c_dev[sn]; sv[dn] = s_dev[sn]
-        n = len(tgt)
+        n = pl["n"]
         if n:
             a.codes[: n * CODE_ROWS].copy_(sc_codes[: n * CODE_ROWS])
             a.scales[:n].copy_(sc_scales[:n])
-        cnt = np.bincount(tg // nbk, minlength=self.E) * BLK if n else np.zeros(self.E, np.int64)
-        ro = np.zeros(self.E + 1, np.int32); ro[1:] = np.cumsum(cnt)
-        a.row_off.copy_(torch.as_tensor(ro))
+        a.row_off.copy_(torch.as_tensor(pl["ro"]))
         if n:
-            ki = ((tg % nbk)[:, None] * BLK + np.arange(BLK)[None]).reshape(-1)
-            a.k_index[: n * BLK].copy_(torch.as_tensor(ki.astype(np.int32)).to(torch.uint16))
-        self._poison_batch(l, p, [(e, b) for e, b, _ in adds])
-        a.content = list(tgt)
-        return len(adds), len(rems)
+            a.k_index[: n * BLK].copy_(torch.as_tensor(pl["ki"]).to(torch.uint16))
+        self._poison_batch(l, p, pl["adds"])
+        a.content = list(pl["tgt"])
+        return len(pl["adds"]), len(pl["rems"])
+
+    # ── async apply (SGLANG_PRISM_REPLAN_ASYNC_APPLY) ──────────────────────────
+    @staticmethod
+    def _pinned(arr, dtype=None):
+        t = torch.as_tensor(np.ascontiguousarray(arr))
+        if dtype is not None:
+            t = t.to(dtype)
+        return t.pin_memory()
+
+    def _build_layer(self, job, l):
+        """Side stream: the new content of every changed projection of layer l into the scratch buffers
+        (kept blocks D2D from the live arena, staged blocks H2D into the landing buffer, then scattered).
+        Decode keeps reading the live arena meanwhile (read-only).  Returns (plans, event)."""
+        dev, side = self.device, self._side
+        plans = {}
+        if self._last_flip_ev is not None:
+            side.wait_event(self._last_flip_ev)   # scratch reuse + the arena state the plan was computed on
+        with torch.cuda.stream(side):
+            for p in PROJS:
+                if (l, p) not in job.target:
+                    continue
+                pl = self.layout_plan(job, l, p)
+                if pl is None:
+                    continue
+                a = self.arenas[l][p]
+                sc_codes, sc_scales = self._scratch[p]
+                cv = sc_codes.view(a.cap, CODE_ROWS, a.n); sv = sc_scales.view(a.cap, 1, a.n)
+                ac = a.codes.view(a.cap, CODE_ROWS, a.n); asv = a.scales.view(a.cap, 1, a.n)
+                if pl["dst_old"].size:
+                    so = self._pinned(pl["src_old"]).to(dev, non_blocking=True)
+                    do = self._pinned(pl["dst_old"]).to(dev, non_blocking=True)
+                    cv[do] = ac[so]; sv[do] = asv[so]
+                if pl["dst_new"].size:
+                    jn = pl["jn"]
+                    j0, j1 = int(jn.min()), int(jn.max()) + 1
+                    lc, ls = self._landing[p]
+                    lc[: j1 - j0].copy_(job.staged[p][0][j0:j1], non_blocking=True)
+                    ls[: j1 - j0].copy_(job.staged[p][1][j0:j1], non_blocking=True)
+                    sn = self._pinned(jn - j0).to(dev, non_blocking=True)
+                    dn = self._pinned(pl["dst_new"]).to(dev, non_blocking=True)
+                    cv[dn] = lc[sn]; sv[dn] = ls[sn]
+                # the flip's small H2D sources, pinned now (kept alive by the plan until the job ends)
+                pl["ro_t"] = self._pinned(pl["ro"])
+                pl["ki_t"] = self._pinned(pl["ki"], torch.int32).to(torch.uint16) if pl["n"] else None
+                if pl["ki_t"] is not None and not pl["ki_t"].is_pinned():
+                    pl["ki_t"] = pl["ki_t"].pin_memory()
+                plans[p] = pl
+            ev = torch.cuda.Event()
+            ev.record(side)
+        return plans, ev
+
+    def _needs_host(self, l, plans) -> bool:
+        """Does the flip of layer l write host memory that kt reads during a step (cold score tables, the
+        kt expert mask)?  Then the host first waits for the previous step to finish."""
+        if self._ktmask.get(l) is not None:
+            return True
+        for p, pl in plans.items():
+            for e, b in pl["adds"] + pl["rems"]:
+                if int(self.base_tier[p][l, e, b]) == 2:
+                    return True
+        return False
+
+    def _table_write_async(self, l, p, blocks, poison: bool):
+        """Poison (NaN) / restore the static-tier score rows of these blocks.  Warm tables (device): enqueued
+        on the current (decode) stream from pinned sources, originals from the host snapshot.  Cold tables
+        (host, kt): written directly (the caller has waited for the previous step)."""
+        if not blocks or os.environ.get("SGLANG_PRISM_REPLAN_DEBUG_NOPOISON") == "1" and poison:
+            return []
+        keep = []
+        eb_all = np.array(blocks, np.int64)
+        tiers = self.base_tier[p][l, eb_all[:, 0], eb_all[:, 1]]
+        for tier in (1, 2):
+            sel = eb_all[tiers == tier]
+            if not len(sel):
+                continue
+            if not poison:
+                ents = [self._poisoned.pop((l, p, int(e), int(b)), None) for e, b in sel]
+                m = np.array([x is not None for x in ents], bool)
+                sel = sel[m]; ents = [x for x in ents if x is not None]
+                if not len(sel):
+                    continue
+            starts = self._block_rows(l, p, tier)[sel[:, 0], sel[:, 1]]
+            if (starts < 0).any():
+                bad = sel[starts < 0][0]
+                raise RuntimeError(f"L{l} {p} e{bad[0]} block {bad[1]}: not a contiguous 32-row block in tier {tier}")
+            t = self._table(l, p, tier)
+            if t is None:
+                raise RuntimeError(f"L{l} {p}: no live score table for tier {tier}")
+            rows = (starts[:, None] + np.arange(BLK)[None]).reshape(-1)
+            if poison:
+                if t.is_cuda:
+                    orig = self._warm_orig[(l, p)][rows].reshape(len(sel), BLK)
+                else:
+                    orig = t[torch.as_tensor(rows)].reshape(len(sel), BLK).numpy().copy()
+                for (e, b), o in zip(sel.tolist(), orig):
+                    self._poisoned[(l, p, e, b)] = (tier, o)
+                vals = np.full(rows.size, np.nan, np.float32)
+            else:
+                vals = np.stack([o for _, o in ents]).reshape(-1).astype(np.float32)
+            if t.is_cuda:
+                r_t, v_t = self._pinned(rows), self._pinned(vals)
+                t.index_copy_(0, r_t.to(t.device, non_blocking=True), v_t.to(t.device, t.dtype, non_blocking=True))
+                keep += [r_t, v_t]
+            else:
+                t[torch.as_tensor(rows)] = torch.as_tensor(vals, dtype=t.dtype)
+        return keep
+
+    def _flip_layer(self, job, l, plans, ev_build):
+        """Decode stream, between two steps: switch layer l to the content built on the side stream."""
+        main = torch.cuda.current_stream(self.device)
+        if self._needs_host(l, plans):
+            ev = torch.cuda.Event()
+            ev.record(main)
+            ev.synchronize()                  # the previous step (and its kt work) is finished
+        main.wait_event(ev_build)
+        keep = []
+        na = nr = 0
+        for p, pl in plans.items():
+            a = self.arenas[l][p]
+            keep += self._table_write_async(l, p, pl["rems"], poison=False)
+            n = pl["n"]
+            sc_codes, sc_scales = self._scratch[p]
+            if n:
+                a.codes[: n * CODE_ROWS].copy_(sc_codes[: n * CODE_ROWS])
+                a.scales[:n].copy_(sc_scales[:n])
+                a.k_index[: n * BLK].copy_(pl["ki_t"], non_blocking=True)
+            a.row_off.copy_(pl["ro_t"], non_blocking=True)
+            keep += self._table_write_async(l, p, pl["adds"], poison=True)
+            a.content = list(pl["tgt"])
+            na += len(pl["adds"]); nr += len(pl["rems"])
+        self._update_skips(l)
+        ev = torch.cuda.Event()
+        ev.record(main)
+        self._last_flip_ev = ev
+        job.keep.append((plans, keep))       # pinned sources stay alive until the job is done
+        return na, nr
+
+    def _init_apply(self, job):
+        if not hasattr(job, "pending"):
+            if self.opts.async_apply:
+                job.pending = sorted({l for (l, p) in job.target
+                                      if job.adds.get((l, p)) or job.removes.get((l, p))})
+            else:
+                job.pending = sorted({l for l, _ in job.target})
+            job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
+            job.built = None; job.keep = []
+
+    def apply_step_async(self, job) -> Optional[dict]:
+        """One step boundary: flip the layer built on the previous step, then build the next one on the side
+        stream (it overlaps the coming decode step).  Returns the stats row when the job is fully applied."""
+        t0 = time.perf_counter()
+        self._init_apply(job)
+        if job.built is not None:
+            l, plans, ev_b = job.built
+            na, nr = self._flip_layer(job, l, plans, ev_b)
+            job.nadd += na; job.nrem += nr
+            job.built = None
+        if job.pending:
+            l = job.pending.pop(0)
+            plans, ev_b = self._build_layer(job, l)
+            job.built = (l, plans, ev_b)
+        dt = time.perf_counter() - t0
+        job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
+        if job.pending or job.built is not None:
+            return None
+        self._stage_free = self._last_flip_ev       # staging H2D reads completed before the last flip
+        return self._finish_job(job, mode="async")
 
     def _update_skips(self, l):
         """Expert-level skip after layer l changed: warm phase skip when every warm block of that phase is
@@ -743,15 +1322,23 @@ class TurnReplanner:
                 any_rows |= t.any(-1)
             return ok & any_rows
         sgu, sdn = self._wskip[l]
-        sgu.copy_(torch.as_tensor(full(1, ("gate", "up"))))
-        sdn.copy_(torch.as_tensor(full(1, ("down",))))
+        fgu, fdn = full(1, ("gate", "up")), full(1, ("down",))
+        if self.opts.async_apply and sgu.is_cuda:
+            # stream-ordered from pinned memory: a pageable copy would block the host on the decode stream
+            sgu.copy_(torch.as_tensor(fgu).pin_memory(), non_blocking=True)
+            sdn.copy_(torch.as_tensor(fdn).pin_memory(), non_blocking=True)
+        else:
+            sgu.copy_(torch.as_tensor(fgu))
+            sdn.copy_(torch.as_tensor(fdn))
         fc = full(2, PROJS)
         if self._ktmask.get(l) is not None:
             if self._ktmask_saved is not None:          # inside a prefill: update the saved decode copy
                 self._ktmask_saved[l] = torch.as_tensor(fc.astype(np.uint8))
             else:
                 self._ktmask[l].copy_(torch.as_tensor(fc.astype(np.uint8)))
-        return int(sgu.sum()), int(sdn.sum()), int(fc.sum())
+        out = int(fgu.sum()), int(fdn.sum()), int(fc.sum())       # host counts: no device read
+        self.__dict__.setdefault("_skip_host", {})[l] = out
+        return out
 
     def apply_job(self, job: Job, layers=None) -> Optional[dict]:
         """Main thread, between decode steps.  `layers`: apply only these layers now (the rest on later
@@ -763,6 +1350,7 @@ class TurnReplanner:
         if not hasattr(job, "pending"):
             job.pending = sorted({l for l, _ in job.target})
             job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
+            job.built = None; job.keep = []
         todo = job.pending if layers is None else [l for l in job.pending if l in set(layers)]
         for l in todo:
             for p in PROJS:
@@ -777,6 +1365,10 @@ class TurnReplanner:
         job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
         if job.pending:
             return None
+        return self._finish_job(job, mode="sync")
+
+    def _finish_job(self, job, mode: str) -> dict:
+        """Stats row of a fully applied (or gated-out) job; log + placement dump."""
         resident = sum(len(self.arenas[l][p].content) * self.blk_bytes[p] for l in self.arenas for p in PROJS)
         row = {"seq": job.seq, "tokens": job.tokens, "adds": job.nadd, "removes": job.nrem,
                "h2d_bytes": int(sum(len(v) * self.blk_bytes[q] for (l, q), v in job.adds.items())),
@@ -786,6 +1378,9 @@ class TurnReplanner:
                "wait_s": round(time.perf_counter() - job.t_start, 2), "pending_bytes": job.pending_bytes,
                "from_warm_store": job.n_from_warm, "skips": self._skip_counts(),
                "error": job.error, "t": time.time()}
+        if self.opts != ReplanOpts():                # new fields only when an overhead control is on
+            row.update(mode=mode, stage_mode=getattr(job, "stage_mode", None), gate=job.gate,
+                       deferred=self.n_deferred, min_tokens=self._min_tokens_now)
         self.stats.append(row)
         if self.log_path:
             with open(self.log_path, "a") as fh:
@@ -853,12 +1448,18 @@ class TurnReplanner:
                 if job.error is not None:
                     self._job = None
                     return
-                if not hasattr(job, "pending"):
-                    job.pending = sorted({l for l, _ in job.target})
-                    job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
-                chunk = job.pending[: self.layers_per_step] if self.layers_per_step > 0 else None
-                if self.apply_job(job, layers=chunk) is not None:
+                if job.skipped:                   # gated out: nothing moves, no device sync
+                    self._init_apply(job)
+                    row = self._finish_job(job, mode="skipped")
+                elif self.opts.async_apply:
+                    row = self.apply_step_async(job)
+                else:
+                    self._init_apply(job)
+                    chunk = job.pending[: self.layers_per_step] if self.layers_per_step > 0 else None
+                    row = self.apply_job(job, layers=chunk)
+                if row is not None:
                     self._job = None
+                    self._after_job(job)
                     if getattr(self, "_turn_pending", False) and not (self.max_jobs and self._seq >= self.max_jobs):
                         self._turn_pending = False
                         self.start_job()          # a turn boundary passed while that job was in flight
@@ -866,7 +1467,23 @@ class TurnReplanner:
             logger.exception("[prism] turn re-plan step hook failed; re-plan disabled")
             self.enabled = False
 
+    def _after_job(self, job) -> None:
+        """SGLANG_PRISM_REPLAN_BACKOFF: after a gated-out job the next solve waits for EMA(decode tokens
+        between jobs) x 2^k new decode tokens (k = consecutive gated-out jobs); an applied job resets it."""
+        if not self.opts.backoff or job.gate is None:
+            return
+        if job.skipped:
+            self._backoff_k = getattr(self, "_backoff_k", 0) + 1
+            self._min_tokens_now = max(self.opts.min_decode_tokens, int(self._tok_ema * 2 ** self._backoff_k))
+        else:
+            self._backoff_k = 0
+            self._min_tokens_now = self.opts.min_decode_tokens
+
     def _skip_counts(self):
+        if self.opts.async_apply:                  # host copies (a device read would wait for the decode stream)
+            h = getattr(self, "_skip_host", {})
+            return {"warm_gu": sum(v[0] for v in h.values()), "warm_dn": sum(v[1] for v in h.values()),
+                    "kt": sum(v[2] for v in h.values()) if any(m is not None for m in self._ktmask.values()) else 0}
         gu = sum(int(v[0].sum()) for v in self._wskip.values()); dn = sum(int(v[1].sum()) for v in self._wskip.values())
         kt = sum(int(m.sum()) for m in self._ktmask.values() if m is not None)
         return {"warm_gu": gu, "warm_dn": dn, "kt": kt}
