@@ -329,6 +329,7 @@ def _pv_replanner(tmp_path, monkeypatch, full_experts=(1, 4)):
         rp._pv_keep[l] = torch.ones(E, dtype=torch.bool)
         rp._pv_s[l] = torch.zeros(E, dtype=torch.bool)
         rp._ktmask[l] = torch.zeros(E, dtype=torch.uint8)
+        rp._pv_nocold[l] = np.logical_and.reduce([~(rp.base_tier[p][l] == 2).any(-1) for p in P])
     job = tr.Job(seq=1, t_start=0.0)
     for l in range(L):
         for p in P:
@@ -366,34 +367,36 @@ def test_prefill_set_fully_promoted_only(tmp_path, monkeypatch):
         assert torch.equal(rp._pv_s[l], torch.as_tensor(S)) and torch.equal(rp._pv_keep[l], torch.as_tensor(~S))
 
 
-def test_prefill_plan_groupings_and_kt_mask(tmp_path, monkeypatch):
+def test_prefill_plan_groupings(tmp_path, monkeypatch):
     rp = _pv_replanner(tmp_path, monkeypatch)
     ids = torch.tensor([[1, 2], [4, 6], [0, 1], [3, 5]])
-    rp.on_prefill_start()                                        # zeroes the kt masks for the prefill
-    pv = rp.prefill_plan(0, ids, _flow())
-    assert pv is not None and pv["cold_g"] is None             # cold on the CPU: kt mask, no GPU grouping
-    assert rp._ktmask[0].tolist() == [0, 1, 0, 0, 1, 0, 0, 0]
     def tiles(g):
         to = g.tile_off.tolist()
         return {e for e in range(E) if to[e + 1] > to[e]}
+    # cold on the GPU view: the whole set moves, cold uses the same restricted grouping as warm
+    pv = rp.prefill_plan(0, ids, _flow(cpu_cold=False, cold_on_gpu=True))
     assert tiles(pv["delta_g"]) == {1, 4}
     assert tiles(pv["warm_g"]) == {0, 2, 3, 5, 6}                # every routed expert except the promoted
+    assert pv["cold_g"] is pv["warm_g"]
     assert torch.equal(pv["warm_g"].pair_off, pv["delta_g"].pair_off)
-    rp.turn_enabled = False
-    rp.on_prefill_end()                                          # decode copy back (zeros: KT_SKIP default
-    assert rp._ktmask[0].tolist() == [0] * E                     # mask was zero before the prefill)
-    pv2 = rp.prefill_plan(1, ids, _flow(cpu_cold=False, cold_on_gpu=True))
-    assert pv2["cold_g"] is pv2["warm_g"]                         # cold GPU view: same restricted grouping
+    # cold on the CPU (kt): only experts without cold rows can move (the fixture's experts all have cold rows)
+    rp.on_prefill_start()
+    assert rp.prefill_plan(0, ids, _flow()) is None
+    rp._pv_nocold[0] = np.array([e == 4 for e in range(E)])      # pretend expert 4 has warm rows only
+    pv = rp.prefill_plan(0, ids, _flow())
+    assert pv["cold_g"] is None and tiles(pv["delta_g"]) == {4} and tiles(pv["warm_g"]) == {0, 1, 2, 3, 5, 6}
+    assert rp._ktmask[0].sum() == 0                              # the kt mask is never used for this
 
 
-@pytest.mark.parametrize("why", ["hybrid", "cpu_warm", "masking", "no_grouping", "graph", "no_kt"])
+@pytest.mark.parametrize("why", ["hybrid", "cpu_warm", "masking", "no_grouping", "graph", "cpu_cold_all_have_cold"])
 def test_prefill_plan_declines(tmp_path, monkeypatch, why):
     rp = _pv_replanner(tmp_path, monkeypatch)
     ids = torch.tensor([[1, 2]])
+    base_kw = dict(cpu_cold=False, cold_on_gpu=True)
     kw = {"hybrid": dict(hybrid=True), "cpu_warm": dict(cpu_warm=True), "masking": dict(masking=True),
-          "no_grouping": dict(grouping=None), "graph": dict(graph_flow=True), "no_kt": {}}[why]
-    if why == "no_kt":
-        rp._ktmask[0] = None
+          "no_grouping": dict(grouping=None), "graph": dict(graph_flow=True),
+          "cpu_cold_all_have_cold": dict(cpu_cold=True, cold_on_gpu=False)}[why]
+    kw = {**base_kw, **kw}
     rp.on_prefill_start()
     assert rp.prefill_plan(0, ids, _flow(**kw)) is None
     if rp._ktmask[0] is not None:

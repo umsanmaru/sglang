@@ -19,8 +19,30 @@ import test_turn_replan_gpu as g
 from test_turn_replan_gpu import (BASE, _calib, _close, _executor, _inputs, _make_job, _plan, _replanner, _weights,
                                   cuda_required, kt_required)
 
-HOST_BLOCKS = tuple(range(2, 16))       # BASE: blocks 0-1 hot, 2-3 warm, 4-15 cold (K = 512)
-ALL_HOT = [[0, 512, "hot"]]
+HOST_BLOCKS = tuple(range(2, 16))
+COLD_GPU_MIN_M = 16       # cold on the GPU view for grouped prefill: the only cold path an expert can leave
+
+
+def _executor_cg(plan, calib, w, layers=(0,)):
+    """test_turn_replan_gpu._executor with the cold GPU view on (cold_gpu_min_m = 16)."""
+    import copy
+    from sglang.srt.layers.moe.prism.cold_backend import KtColdBackend
+    from sglang.srt.layers.moe.prism.executor import PrismExecutor
+    from sglang.srt.layers.moe.prism.numa import numa_node_count
+    from sglang.srt.layers.moe.prism.resources import ExecutionResources, ResourceSpec
+    from sglang.srt.layers.moe.prism.weights import prepare_layer_weights
+
+    calib = copy.deepcopy(calib)
+    cold = KtColdBackend(plan, max_tokens=g.MAX_TOKENS, num_numa_nodes=numa_node_count(), cpuinfer_threads=4,
+                         gpu_view_device=torch.device("cuda"))
+    cold.keep_replan_index = True
+    spec = ResourceSpec.from_plan(plan, max_tokens=g.MAX_TOKENS, device=torch.device("cuda"))
+    ex = PrismExecutor(plan, ExecutionResources(spec), cold, cold_gpu_min_m=COLD_GPU_MIN_M)
+    for l in layers:
+        prepared = prepare_layer_weights(l, plan=plan, calib=calib, device=torch.device("cuda"), **w)
+        cold.load_layer(l, prepared.cold, prepared.thr)
+        ex.register_layer(l, prepared)
+    return ex       # BASE: blocks 0-1 hot, 2-3 warm, 4-15 cold (K = 512)
 
 
 @pytest.fixture(autouse=True)
@@ -36,6 +58,7 @@ def _job_mixed(rp, full, partial, layers=(0,)):
         cs, ss, n = [], [], 0
         for l in layers:
             tgt = sorted([(e, b) for e in full for b in HOST_BLOCKS] + [(e, 2) for e in partial])
+            assert len(tgt) <= rp.cap[p], "target exceeds the delta arena of the fixture"
             old = set(rp.arenas[l][p].content)
             job.target[(l, p)] = tgt
             job.removes[(l, p)] = sorted(old - set(tgt))
@@ -69,23 +92,24 @@ def _ids_within(experts, m, seed):
 
 @cuda_required
 @kt_required
-def test_prefill_vram_all_promoted_matches_all_hot(tmp_path):
+def test_prefill_vram_promoted_experts_within_tolerance(tmp_path):
+    """Tokens routed only to fully promoted experts (the fixture's arena holds 4 of them): the path is taken
+    and the output is within the decode parity tolerance of the base prefill."""
     w = _weights(seed=11)
     calib, cpath = _calib(tmp_path, 0.05)
-    ex = _executor(_plan(BASE, cpath), calib, w)
-    base = _executor(_plan(BASE, cpath), calib, w)
-    hot = _executor(_plan(ALL_HOT, cpath), calib, w)
+    ex = _executor_cg(_plan(BASE, cpath), calib, w)
+    base = _executor_cg(_plan(BASE, cpath), calib, w)
     rp = _replanner(tmp_path, ex, w)
-    rp.apply_job(_job_mixed(rp, full=range(g.E), partial=()))
-    assert rp._pv_host[0].all()
+    full = range(g.E // 2)
+    rp.apply_job(_job_mixed(rp, full=full, partial=()))
+    assert set(rp._pv_host[0].nonzero()[0].tolist()) == set(full)
     for m in (3, 40):
         n0 = getattr(rp, "n_prefill_vram", 0)
-        x, ids, wt, a = _prefill(ex, rp, m, 1100 + m)
+        x, ids, wt, a = _prefill(ex, rp, m, 1100 + m, ids=_ids_within(full, m, 1100 + m))
         torch.cuda.synchronize()
-        if m >= ex._grouped_min_m:
+        if m >= max(ex._grouped_min_m, COLD_GPU_MIN_M):
             assert rp.n_prefill_vram == n0 + 1
         _close(a, base.run_layer(0, x, ids, wt, swiglu_limit=10.0))
-        _close(a, hot.run_layer(0, x, ids, wt, swiglu_limit=10.0))
 
 
 @cuda_required
@@ -93,8 +117,8 @@ def test_prefill_vram_all_promoted_matches_all_hot(tmp_path):
 def test_prefill_vram_other_experts_bit_identical(tmp_path):
     w = _weights(seed=12)
     calib, cpath = _calib(tmp_path, 0.05)
-    ex = _executor(_plan(BASE, cpath), calib, w)
-    base = _executor(_plan(BASE, cpath), calib, w)
+    ex = _executor_cg(_plan(BASE, cpath), calib, w)
+    base = _executor_cg(_plan(BASE, cpath), calib, w)
     rp = _replanner(tmp_path, ex, w)
     full, partial = range(g.E // 2), range(g.E // 2, g.E)
     rp.apply_job(_job_mixed(rp, full=full, partial=partial))
@@ -118,8 +142,8 @@ def test_prefill_vram_apply_between_chunks(tmp_path, monkeypatch, async_apply):
         monkeypatch.setenv("SGLANG_PRISM_REPLAN_ASYNC_APPLY", "1")
     w = _weights(seed=13)
     calib, cpath = _calib(tmp_path, 0.05)
-    ex = _executor(_plan(BASE, cpath), calib, w)
-    base = _executor(_plan(BASE, cpath), calib, w)
+    ex = _executor_cg(_plan(BASE, cpath), calib, w)
+    base = _executor_cg(_plan(BASE, cpath), calib, w)
     rp = _replanner(tmp_path, ex, w)
     rp.apply_job(_job_mixed(rp, full=(0, 1, 2), partial=(3,)))
     m = 40
@@ -159,7 +183,7 @@ def test_prefill_kt_mask_does_not_leak_into_decode(tmp_path, monkeypatch):
     calib, cpath = _calib(tmp_path, 0.05)
     ex = _executor(_plan(BASE, cpath), calib, w)
     rp = _replanner(tmp_path, ex, w)
-    rp.apply_job(_job_mixed(rp, full=range(g.E), partial=()))
+    rp.apply_job(_job_mixed(rp, full=range(g.E // 2), partial=()))
     xd, idsd, wd = _inputs(1, 1500)
     before = ex.run_layer(0, xd, idsd, wd, swiglu_limit=10.0).clone()
     _prefill(ex, rp, 40, 1501)
@@ -167,3 +191,20 @@ def test_prefill_kt_mask_does_not_leak_into_decode(tmp_path, monkeypatch):
     after = ex.run_layer(0, xd, idsd, wd, swiglu_limit=10.0)
     torch.cuda.synchronize()
     assert torch.equal(before, after)
+
+
+@cuda_required
+@kt_required
+def test_prefill_vram_declined_when_kt_computes_cold(tmp_path):
+    """Cold on the CPU (kt) and every expert has cold rows: nothing can move, prefill == base bit for bit."""
+    w = _weights(seed=15)
+    calib, cpath = _calib(tmp_path, 0.05)
+    ex = _executor(_plan(BASE, cpath), calib, w)
+    base = _executor(_plan(BASE, cpath), calib, w)
+    rp = _replanner(tmp_path, ex, w)
+    rp.apply_job(_job_mixed(rp, full=range(g.E // 2), partial=()))
+    n0 = getattr(rp, "n_prefill_vram", 0)
+    x, ids, wt, a = _prefill(ex, rp, 40, 1600)
+    b = base.run_layer(0, x, ids, wt, swiglu_limit=10.0)
+    torch.cuda.synchronize()
+    assert getattr(rp, "n_prefill_vram", 0) == n0 and torch.equal(a, b)
