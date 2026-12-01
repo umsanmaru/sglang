@@ -54,8 +54,9 @@ Overhead controls (all env-gated, default off = the behaviour above; see ReplanO
   step (an event) when it must write kt's host-side score tables.
 * SGLANG_PRISM_REPLAN_PREFILL_VRAM=1: prefill (grouped, M > 1) computes the experts whose host rows of all
   three projections are all in the delta tier from VRAM: the delta tier runs with a grouping restricted to
-  them, the warm tier (and the cold GPU view) with a grouping that excludes them, kt skips them through its
-  expert mask.  Same mechanism as the cold hybrid split (masked experts get no tiles; zero-initialized
+  them, the warm tier (and the cold GPU view) with a grouping that excludes them.  When kt computes cold on
+  the CPU (prefill M < SGLANG_PRISM_COLD_GPU_MIN_M, default 1536) only experts without cold rows qualify: kt's
+  expert mask does not skip anything on the partial path in this kt build.  Same mechanism as the cold hybrid split (masked experts get no tiles; zero-initialized
   partials), no kernel change.  Not bit-identical for those experts' pairs (one bf16-rounded delta partial
   instead of warm + cold partials, ~1 ulp of the partial scale); every other pair is.  See prefill_plan().
 * SGLANG_PRISM_REPLAN_GATE=skip|shrink: a job runs (or keeps only the regions) whose predicted gain,
@@ -542,6 +543,7 @@ class TurnReplanner:
         self._pv_host: dict = {}           # PREFILL_VRAM: fully promoted experts per layer (host / device masks)
         self._pv_keep: dict = {}
         self._pv_s: dict = {}
+        self._pv_nocold: dict = {}         # experts without cold rows (the only ones that can move when kt runs cold)
         self._kt_decode_skip = True
         if self.opts != ReplanOpts():
             logger.info("[prism] turn re-plan overhead controls: %s", self.opts)
@@ -616,6 +618,10 @@ class TurnReplanner:
         self._wskip[layer] = (torch.zeros(self.E, dtype=torch.bool, device=dev), torch.zeros(self.E, dtype=torch.bool, device=dev))
         if self.opts.prefill_vram:
             self._pv_host[layer] = np.zeros(self.E, bool)
+            nocold = np.ones(self.E, bool)
+            for p in PROJS:
+                nocold &= ~(self.base_tier[p][layer] == 2).any(-1)
+            self._pv_nocold[layer] = nocold
             self._pv_keep[layer] = torch.ones(self.E, dtype=torch.bool, device=dev)
             self._pv_s[layer] = torch.zeros(self.E, dtype=torch.bool, device=dev)
         self._warm_store[layer] = {}
@@ -1430,23 +1436,34 @@ class TurnReplanner:
         """Called by the executor for each eager grouped (prefill) layer call, before the cold submit.  None:
         this call runs exactly as before.  Otherwise {warm_g, cold_g, delta_g}: groupings for the warm tier and
         the cold GPU view (fully promoted experts get no tiles) and for the delta tier (only those experts);
-        the cold CPU path skips them through the kt expert mask written here (the prefill copy; on_prefill_end
-        restores the decode mask).  Declined (None) when a path cannot skip an expert: cold hybrid split, warm
-        on the kt CPU instance, cold on the CPU without a kt mask."""
+        when kt computes cold on the CPU, only experts without cold rows qualify (see below).  Declined (None)
+        when a path cannot skip an expert: cold hybrid split, warm on the kt CPU instance, no qualifying expert."""
         if not self.opts.prefill_vram or flow.masking or flow.grouping is None or flow.graph_flow:
             return None
         S = self._pv_host.get(layer)
         if S is None or not S.any():
             return None
-        kt = self._ktmask.get(layer)
-        if flow.hybrid or flow.cpu_warm or (flow.cpu_cold and kt is None):
+        if flow.hybrid or flow.cpu_warm:
             return None
         from sglang.srt.layers.moe.prism.grouping import build_grouping
 
         if flow.cpu_cold:
-            kt.copy_(torch.as_tensor(S.astype(np.uint8)))
-        g_keep = build_grouping(topk_ids, self.E, expert_mask=self._pv_keep[layer])
-        g_s = build_grouping(topk_ids, self.E, expert_mask=self._pv_s[layer])
+            # kt computes the cold rows on the CPU in this call.  Its per-expert skip mask
+            # (set_node_gpu_experts_mask) has no effect on the partial path in this kt build (measured on GPU
+            # 2026-12-01: kt partials identical with the mask all 0 and all 1, M = 1..40), so an expert with
+            # cold rows cannot leave kt: only experts without cold rows (their host rows are all warm) move.
+            S = S & self._pv_nocold[layer]
+            if not S.any():
+                return None
+            dev = self._pv_s[layer].device
+            s_t = torch.as_tensor(S)
+            keep_t = torch.as_tensor(~S)
+            if dev.type == "cuda":
+                s_t, keep_t = s_t.pin_memory().to(dev, non_blocking=True), keep_t.pin_memory().to(dev, non_blocking=True)
+        else:
+            s_t, keep_t = self._pv_s[layer], self._pv_keep[layer]
+        g_keep = build_grouping(topk_ids, self.E, expert_mask=keep_t)
+        g_s = build_grouping(topk_ids, self.E, expert_mask=s_t)
         self.n_prefill_vram = getattr(self, "n_prefill_vram", 0) + 1
         return {"warm_g": g_keep, "cold_g": g_keep if flow.cold_on_gpu else None, "delta_g": g_s}
 
