@@ -213,6 +213,19 @@ def _build_phase_ports(staging) -> dict:
     }
 
 
+def _moe_num_real_rows() -> Optional[torch.Tensor]:
+    """Device tensor with the number of non-padded rows of the current batch, or None.
+
+    sglang keeps it in a static buffer that a captured CUDA graph reads at replay, so a mask
+    built from it follows the real batch size without any host code in the graph."""
+    from sglang.srt.model_executor.forward_context import get_forward_context, has_forward_context
+
+    if not has_forward_context():
+        return None
+    get_bound = get_forward_context().moe_num_token_non_padded
+    return get_bound() if get_bound is not None else None
+
+
 class PrismExecutor:
     """레이어 상태(티어, cold 여부)와 공유 리소스로 2-phase를 조율."""
 
@@ -246,7 +259,8 @@ class PrismExecutor:
                  cold_async: bool = False,
                  cold_split: bool = False,
                  mask_stats=None,
-                 thr_ctrl=None):
+                 thr_ctrl=None,
+                 route_stats=None):
         """cold_stream: eager에서도 cold submit/sync를 stream 통합으로 (opt-in).
         force_graph_path: 캡처 없이 graph-safe 경로 강제 (테스트/디버그).
         capture_mode_fn: sglang CudaGraphRunner의 capture 구간(캡처 전 워밍업
@@ -326,6 +340,9 @@ class PrismExecutor:
         self._mask_stats = mask_stats
         # Online threshold controller (thr_ctrl.ThresholdController; None = calibrated tables).
         self._thr_ctrl = thr_ctrl
+        # Decode routing recorder (route_stats.RouteRecorder; None = off). Graph-safe: its
+        # device ops are captured with the layer and replay with it.
+        self._route_stats = route_stats
         # cold task가 나중에 읽는 qlen — 주소 고정 멤버 (계약 ④의 포인터 경유)
         self._qlen_pin = torch.zeros(1, dtype=torch.int32)
         # graph/stream 경로의 bs별 qlen 버퍼 — 격리 이유는 `_qlen_pin_for` 참조.
@@ -374,6 +391,8 @@ class PrismExecutor:
         self._layer_has_cold[layer_idx] = has_cold
         if self._mask_stats is not None:
             self._mask_stats.register_layer(layer_idx)
+        if self._route_stats is not None:
+            self._route_stats.register_layer(layer_idx)
         self._layer_cold_gpu[layer_idx] = cold_gpu is not None
         self._layer_warm_kt[layer_idx] = warm_kt is not None
 
@@ -569,6 +588,9 @@ class PrismExecutor:
         _nvtx_push(f"prism.L{layer_idx}")
         flow = self._plan_flow(layer_idx, hidden.shape[0], topk_ids.shape[1],
                                topk_ids, topk_weights, hidden.device)
+        if self._route_stats is not None:
+            self._route_stats.observe(layer_idx, topk_ids, graph_flow=flow.graph_flow,
+                                      num_real=_moe_num_real_rows())
 
         # ── Phase 1: gateup ──────────────────────────────────────────────
         self._observe(layer_idx, GATEUP, hidden, topk_ids, flow)

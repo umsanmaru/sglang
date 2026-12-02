@@ -55,6 +55,14 @@ _ENV_MASK_STATS_EVERY = "SGLANG_PRISM_MASK_STATS_EVERY"
 _ENV_MASK_STATS_NANPROBE = "SGLANG_PRISM_MASK_STATS_NANPROBE"
 # JSON path for the threshold controller's per-window (alpha, sparsity) report, written at exit.
 _ENV_THR_CTRL_LOG = "SGLANG_PRISM_THR_CTRL_LOG"
+# Decode routing recorder (route_stats.py): output .pt path. Graph-safe device counters,
+# flushed on each eager prefill. Default off.
+_ENV_ROUTE_STATS = "SGLANG_PRISM_ROUTE_STATS"
+# Ring-buffer length (decode tokens) of the per-token top-k trace; 0 = counters only.
+_ENV_ROUTE_STATS_TRACE = "SGLANG_PRISM_ROUTE_STATS_TRACE"
+# mask_stats: also write per-(layer, expert, pair) survival counters in the planner's SURV
+# format (profiler/scripts/surv_to_sparsity.py). Needs SGLANG_PRISM_MASK_STATS + eager decode.
+_ENV_MASK_STATS_SURV = "SGLANG_PRISM_MASK_STATS_SURV"
 
 
 
@@ -182,3 +190,15 @@ class PrismEnvConfig:
     @property
     def thr_ctrl_log_path(self) -> str | None:
         return self.env.get(_ENV_THR_CTRL_LOG)
+
+    @property
+    def route_stats_path(self) -> str | None:
+        return self.env.get(_ENV_ROUTE_STATS) or None
+
+    @property
+    def route_stats_trace(self) -> int:
+        return int(self.env.get(_ENV_ROUTE_STATS_TRACE, "0"))
+
+    @property
+    def mask_stats_surv_path(self) -> str | None:
+        return self.env.get(_ENV_MASK_STATS_SURV) or None
