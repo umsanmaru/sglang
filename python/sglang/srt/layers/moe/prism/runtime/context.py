@@ -141,6 +141,13 @@ class PrismRuntime:
                                        every=self._bindings.config().mask_stats_every,
                                        nan_probe=self._bindings.config().mask_stats_nan_probe,
                                        thr_ctrl=self.thr_ctrl)
+            streamer = None
+            cfg = self._bindings.config()
+            if cfg.prefill_stream:
+                from sglang.srt.layers.moe.prism.prefill_stream import PrefillStreamer
+
+                streamer = PrefillStreamer(device, cfg.prefill_stream_buf_bytes,
+                                           slots=cfg.prefill_stream_slots)
             self._executor = PrismExecutor(
                 self.plan, self._resources,
                 self.cold() if (self.has_cold or
@@ -160,6 +167,8 @@ class PrismRuntime:
                 cold_split=self._bindings.config().cold_split,
                 mask_stats=mask_stats,
                 thr_ctrl=self.thr_ctrl,
+                prefill_stream=streamer,
+                prefill_stream_min_m=cfg.prefill_stream_min_tokens if streamer is not None else None,
             )
         return self._executor
 

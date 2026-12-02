@@ -55,6 +55,12 @@ _ENV_MASK_STATS_EVERY = "SGLANG_PRISM_MASK_STATS_EVERY"
 _ENV_MASK_STATS_NANPROBE = "SGLANG_PRISM_MASK_STATS_NANPROBE"
 # JSON path for the threshold controller's per-window (alpha, sparsity) report, written at exit.
 _ENV_THR_CTRL_LOG = "SGLANG_PRISM_THR_CTRL_LOG"
+# Long-prompt prefill: stage warm/cold weights in a VRAM ring layer by layer (prefill_stream.py)
+# instead of in-place UVA reads. Off unless "1". Applies to grouped prefill with M >= MIN_TOKENS.
+_ENV_PREFILL_STREAM = "SGLANG_PRISM_PREFILL_STREAM"
+_ENV_PREFILL_STREAM_MIN_TOKENS = "SGLANG_PRISM_PREFILL_STREAM_MIN_TOKENS"
+_ENV_PREFILL_STREAM_BUF_MB = "SGLANG_PRISM_PREFILL_STREAM_BUF_MB"
+_ENV_PREFILL_STREAM_SLOTS = "SGLANG_PRISM_PREFILL_STREAM_SLOTS"
 
 
 
@@ -182,3 +188,19 @@ class PrismEnvConfig:
     @property
     def thr_ctrl_log_path(self) -> str | None:
         return self.env.get(_ENV_THR_CTRL_LOG)
+
+    @property
+    def prefill_stream(self) -> bool:
+        return self.env.get(_ENV_PREFILL_STREAM) == "1"
+
+    @property
+    def prefill_stream_min_tokens(self) -> int:
+        return max(1, int(self.env.get(_ENV_PREFILL_STREAM_MIN_TOKENS, "2048")))
+
+    @property
+    def prefill_stream_buf_bytes(self) -> int:
+        return int(float(self.env.get(_ENV_PREFILL_STREAM_BUF_MB, "1024")) * (1 << 20))
+
+    @property
+    def prefill_stream_slots(self) -> int:
+        return int(self.env.get(_ENV_PREFILL_STREAM_SLOTS, "2"))
