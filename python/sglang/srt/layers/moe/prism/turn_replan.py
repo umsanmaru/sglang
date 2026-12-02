@@ -63,9 +63,19 @@ Overhead controls (runtime/config.py, all default off = the behaviour above; see
 * SGLANG_PRISM_REPLAN_GATE=skip|shrink: a job runs (or keeps only the regions) whose predicted gain,
   planner objective delta x expected decode tokens, covers the measured apply cost.
 
-Configuration
--------------
+Configuration and failures
+--------------------------
 Every knob is read in runtime/config.py (ReplanSettings) and passed in; this module reads no environment.
+``TurnReplanner.status()`` reports enabled / disabled (with the reason), the load-time fill result, jobs
+applied / gated out / deferred / failed and the last error; ``PrismRuntime.replan_status()`` returns it.
+* A failure inside an apply (restore, copy, row_off / k_index rewrite, poison, skip masks) is fatal in every
+  mode: the layer could be left with data and masks that disagree (rows computed twice or not at all), so
+  the server stops (runtime/flag_monitor.terminate_server, one CRITICAL line).
+* Any other failure (a job's solve / staging, the step hook, the load-time fill) logs one WARNING; a failed
+  job is dropped (nothing was applied), a hook failure turns re-plan off.  SGLANG_PRISM_REPLAN_STRICT=1
+  stops the server on any of these too (and on a fallback from the async to the default apply).
+* The decode hook is registered through DecodeCudaGraphRunner's pre-replay callback list; if that is not
+  possible start-up fails (install_decode_hook).
 """
 
 from __future__ import annotations
@@ -390,18 +400,36 @@ class Job:
     done: threading.Event = field(default_factory=threading.Event)
 
 
+class ReplanFatal(RuntimeError):
+    """An apply failed midway; the server has been told to stop (on_fatal).  Callers only unwind."""
+
+
 class TurnReplanner:
     """n0: weight of the calibration prior in the routing estimate, in tokens.  settings: every other knob
-    (runtime/config.py ReplanSettings; None = the defaults)."""
+    (runtime/config.py ReplanSettings; None = the defaults).  on_fatal(message): the fail-stop action
+    (default runtime/flag_monitor.terminate_server; tests inject one that returns)."""
 
     def __init__(self, asset_path: str, ckpt_dir: str, device, *, budget_bytes: float,
                  num_layers: int, num_experts: int, top_k: int, hidden: int, inter: int,
                  n0: float = 512.0, log_path: Optional[str] = None, fmt=None, enabled: bool = True,
-                 max_stage_blocks: int = 40000, settings: Optional[ReplanSettings] = None):
+                 max_stage_blocks: int = 40000, settings: Optional[ReplanSettings] = None, on_fatal=None):
         import dataclasses
 
         settings = ReplanSettings() if settings is None else settings
         self.settings = settings
+        if on_fatal is None:
+            from sglang.srt.layers.moe.prism.runtime.flag_monitor import terminate_server as on_fatal
+        self.on_fatal = on_fatal
+        self.strict = bool(settings.strict)
+        # observable state (status())
+        self.disabled_reason: Optional[str] = None
+        self.load_fill = "pending"         # pending | ok | failed
+        self.jobs_applied = 0              # fully applied jobs (the load-time fill included)
+        self.jobs_gated = 0                # gated out by SGLANG_PRISM_REPLAN_GATE (nothing moved)
+        self.jobs_failed = 0               # solve / staging failed; nothing applied
+        self.last_error: Optional[str] = None
+        self.hook_installed = False
+        self.async_fallback: Optional[str] = None
         a = dict(np.load(asset_path))
         La = a["f_old"].shape[0]
         if num_layers < La:      # truncated model: keep layers [0, num_layers), scale the expert budget
@@ -1264,7 +1292,20 @@ class TurnReplanner:
         return keep
 
     def _flip_layer(self, job, l, plans, ev_build):
-        """Decode stream, between two steps: switch layer l to the content built on the side stream."""
+        """Decode stream, between two steps: switch layer l to the content built on the side stream.  Any
+        exception here leaves the layer half switched and is fatal (_apply_fatal)."""
+        try:
+            return self._flip_layer_inner(job, l, plans, ev_build)
+        except Exception as err:
+            self._apply_fatal(f"async apply (switch) of layer {l}", err)
+
+    def _flip_layer_inner(self, job, l, plans, ev_build):
+        # Consistency point: everything a decode step reads changes between two steps.  Device state (arena
+        # codes / scales, k_index, row_off, warm score tables, warm skip vectors, prefill masks) is written on
+        # the decode stream after main.wait_event(ev_build), so the next replay, enqueued on the same stream
+        # after this hook, sees all of it and the previous step none of it.  Host state that kt reads during
+        # a step (cold score tables, kt expert mask) is written only after the host waited for the previous
+        # step (_needs_host), and before the next replay is enqueued.
         main = torch.cuda.current_stream(self.device)
         if self._needs_host(l, plans):
             ev = torch.cuda.Event()
@@ -1296,11 +1337,15 @@ class TurnReplanner:
 
     def _async_fallback(self, why: str) -> None:
         """Switch to the default (sync) apply for the rest of the run; logged once.  Nothing half-applied:
-        a build only writes the scratch / landing buffers, the arena changes at the flip."""
-        if self.opts.async_apply:
+        a build only writes the scratch / landing buffers, the arena changes at the flip.  Strict mode: a
+        fallback is a failure (the measured configuration would not be the requested one)."""
+        was = self.opts.async_apply
+        if was:
             logger.warning("[prism] turn re-plan: async apply unavailable (%s); using the default apply", why)
         self.opts.async_apply = False
         self.async_fallback = why
+        if was and self.strict:
+            self._stop(f"turn re-plan async apply fell back to the default apply ({why}) in strict mode")
 
     def _init_apply(self, job):
         if not hasattr(job, "pending"):
@@ -1465,23 +1510,32 @@ class TurnReplanner:
         steps, bounding the per-step stall); returns the stats row once the whole job is applied."""
         t0 = time.perf_counter()
         cuda = self.device.type == "cuda"
-        if cuda:
-            torch.cuda.synchronize()          # every stream: in-flight replays (and their kt host nodes) done
         if not hasattr(job, "pending"):
             job.pending = sorted({l for l, _ in job.target})
             job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
             job.built = None; job.keep = []
         todo = job.pending if layers is None else [l for l in job.pending if l in set(layers)]
-        for l in todo:
-            for p in PROJS:
-                if (l, p) in job.target:
-                    na, nr = self._apply_key(job, l, p)
-                    job.nadd += na; job.nrem += nr
-            self._update_skips(l)
-            self._update_prefill_set(l)
+        # Consistency point: the device is idle (synchronize on every stream: in-flight replays and their kt
+        # work are done) and no step starts before this returns (it runs before the next replay is enqueued,
+        # and synchronizes again at the end).  Restore, copies, row_off / k_index, poison and skip masks of a
+        # layer all land in that window.  An exception in it can leave a layer whose data and masks disagree
+        # (rows computed twice or not at all): fatal in every mode.
+        l = None
+        try:
+            if cuda:
+                torch.cuda.synchronize()
+            for l in todo:
+                for p in PROJS:
+                    if (l, p) in job.target:
+                        na, nr = self._apply_key(job, l, p)
+                        job.nadd += na; job.nrem += nr
+                self._update_skips(l)
+                self._update_prefill_set(l)
+            if cuda:
+                torch.cuda.synchronize()
+        except Exception as err:
+            self._apply_fatal(f"apply of layer {l}" if l is not None else "apply (device sync)", err)
         job.pending = [l for l in job.pending if l not in set(todo)]
-        if cuda:
-            torch.cuda.synchronize()
         dt = time.perf_counter() - t0
         job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
         if job.pending:
@@ -1502,6 +1556,10 @@ class TurnReplanner:
         if self.opts != ReplanOpts():                # new fields only when an overhead control is on
             row.update(mode=mode, stage_mode=getattr(job, "stage_mode", None), gate=job.gate,
                        deferred=self.n_deferred, min_tokens=self._min_tokens_now)
+        if mode == "skipped":
+            self.jobs_gated += 1
+        else:
+            self.jobs_applied += 1
         self.stats.append(row)
         if self.log_path:
             with open(self.log_path, "a") as fh:
@@ -1546,14 +1604,22 @@ class TurnReplanner:
         self.start_job()
 
     def _initial_fill(self) -> None:
+        """Prior-only fill (job 1).  A failed solve / staging leaves the delta tier empty (later jobs can still
+        fill it): load_fill = "failed", re-plan stays on.  Any other exception turns re-plan off."""
         try:
             job = self.start_job(sync=True, prior_only=True)
             self._job = None
             if job.error is None:
                 self.apply_job(job)
-        except Exception:
-            logger.exception("[prism] turn re-plan initial fill failed; re-plan disabled")
-            self.enabled = False
+                self.load_fill = "ok"
+            else:
+                self.load_fill = "failed"
+                self._job_failed(job, "load-time fill")
+        except ReplanFatal:
+            self.load_fill = "failed"
+        except Exception as err:
+            self.load_fill = "failed"
+            self._fail("load-time fill", err)
         self._initialized = True
 
     def on_decode_step(self) -> None:
@@ -1568,6 +1634,7 @@ class TurnReplanner:
             if job is not None and job.done.is_set():
                 if job.error is not None:
                     self._job = None
+                    self._job_failed(job, f"job {job.seq}")
                     return
                 if job.skipped:                   # gated out: nothing moves, no device sync
                     self._init_apply(job)
@@ -1584,9 +1651,57 @@ class TurnReplanner:
                     if getattr(self, "_turn_pending", False) and not (self.max_jobs and self._seq >= self.max_jobs):
                         self._turn_pending = False
                         self.start_job()          # a turn boundary passed while that job was in flight
-        except Exception:
-            logger.exception("[prism] turn re-plan step hook failed; re-plan disabled")
+        except ReplanFatal:
+            return                                # an apply failed: already logged and stopping
+        except Exception as err:
+            self._fail("decode step hook", err)
+
+    # ── failure handling (module docstring, "Configuration and failures") ────────
+    def _stop(self, message: str, exc: Optional[BaseException] = None) -> None:
+        """Fail-stop: one CRITICAL line, then on_fatal (terminate_server: stops the server process tree)."""
+        self.enabled = False
+        if self.disabled_reason is None:
+            self.disabled_reason = message
+        logger.critical("[prism] %s", message, exc_info=exc)
+        self.on_fatal(message)
+
+    def _apply_fatal(self, what: str, err: BaseException) -> None:
+        """A failure inside an apply: the placement may be inconsistent.  Fatal regardless of strict mode."""
+        self.last_error = f"{what}: {err!r}"
+        self.disabled_reason = f"fatal: {self.last_error}"
+        self._stop(f"turn re-plan FATAL: {what} failed ({err!r}); the layer's delta-tier data and static-tier "
+                   f"masks may disagree (rows computed twice or not at all), so the server stops. Restart it; "
+                   f"unset SGLANG_PRISM_REPLAN_GB to serve without re-plan.", exc=err)
+        raise ReplanFatal(self.last_error) from err
+
+    def _fail(self, what: str, err: BaseException) -> None:
+        """A re-plan failure outside an apply: re-plan off (one WARNING), the placement as last applied stays.
+        Strict mode: fail-stop."""
+        self.last_error = f"{what}: {err!r}"
+        if self.enabled:
             self.enabled = False
+            self.disabled_reason = self.last_error
+            logger.warning("[prism] turn re-plan disabled: %s failed (%r); the placement as last applied stays",
+                           what, err, exc_info=err)
+        if self.strict:
+            self._stop(f"turn re-plan failure in strict mode: {self.last_error}")
+
+    def _job_failed(self, job, what: str) -> None:
+        """A job whose solve / staging failed (job.error): nothing was applied; dropped.  Strict: fail-stop."""
+        self.jobs_failed += 1
+        self.last_error = f"{what}: {job.error}"
+        logger.warning("[prism] turn re-plan %s failed (%s); dropped, placement unchanged", what, job.error)
+        if self.strict:
+            self._stop(f"turn re-plan failure in strict mode: {self.last_error}")
+
+    def status(self) -> dict:
+        """Observable state for the runtime / benchmarks (PrismRuntime.replan_status())."""
+        return {"enabled": bool(self.enabled), "disabled_reason": self.disabled_reason, "strict": self.strict,
+                "hook_installed": self.hook_installed, "load_fill": self.load_fill,
+                "jobs_applied": self.jobs_applied, "jobs_gated": self.jobs_gated,
+                "jobs_deferred": self.n_deferred, "jobs_failed": self.jobs_failed, "last_error": self.last_error,
+                "async_apply": bool(self.opts.async_apply), "async_fallback": self.async_fallback,
+                "kt_skip": bool(self._kt_decode_skip)}
 
     def _after_job(self, job) -> None:
         """SGLANG_PRISM_REPLAN_BACKOFF: after a gated-out job the next solve waits for EMA(decode tokens
@@ -1622,21 +1737,19 @@ class TurnReplanner:
             json.dump(out, fh)
 
 
-def install_decode_hook(rp: TurnReplanner) -> bool:
+def install_decode_hook(rp: TurnReplanner, register=None) -> None:
+    """Run rp.on_decode_step() before every decode CUDA-graph replay, through the graph runner's pre-replay
+    callback list (decode_cuda_graph_runner.register_pre_replay_callback; `register` overrides it in tests).
+    Re-plan applies only there, so if the callback cannot be registered start-up fails here instead of
+    serving with re-plan "on" and never applied."""
     try:
-        from sglang.srt.model_executor.runner import decode_cuda_graph_runner as m
-    except Exception:
-        logger.warning("[prism] turn re-plan: decode graph runner not importable; no hook")
-        return False
-    cls = m.DecodeCudaGraphRunner
-    if getattr(cls.execute, "_prism_replan_hook", False):
-        return True
-    orig = cls.execute
-
-    def execute(self, forward_batch, *a, **kw):
-        rp.on_decode_step()
-        return orig(self, forward_batch, *a, **kw)
-
-    execute._prism_replan_hook = True
-    cls.execute = execute
-    return True
+        if register is None:
+            from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+                register_pre_replay_callback as register,
+            )
+        register(rp.on_decode_step)
+    except Exception as err:
+        raise RuntimeError(
+            "[prism] turn re-plan is on (SGLANG_PRISM_REPLAN_GB > 0) but its decode pre-replay hook could not "
+            f"be installed ({err!r}); refusing to start with re-plan never applied") from err
+    rp.hook_installed = True
