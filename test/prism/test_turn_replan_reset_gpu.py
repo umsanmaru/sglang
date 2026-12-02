@@ -11,7 +11,9 @@ fresh.  After the reset:
   * the same input sequence (prefill, decode steps, a migration, several controller windows) gives
     bit-identical outputs, counters, alpha and windows on A and B.
 Sync and async apply, controller on and off; reset with a job in flight (default apply stopped between
-layers; async build not switched; switched + next built); a second reset moves nothing.
+layers; async build not switched; switched + next built); a second reset moves nothing.  Cold source
+(SGLANG_PRISM_REPLAN_COLD_SOURCE) slab and file: the restore job reads its cold blocks from kt's cold slab or
+the checkpoint reader, and the result equals the fresh executor either way.
 KT_SKIP=1 is in test_turn_replan_reset_skip_gpu.py (own process, like test_turn_replan_skip_gpu.py).
 """
 import json
@@ -186,6 +188,33 @@ def test_reset_equals_fresh_executor(tmp_path, monkeypatch, ctrl_on, async_apply
     third = a.rt.reset_state()
     assert (third["replan"]["adds"], third["replan"]["removes"], third["replan"]["h2d_bytes"]) == (0, 0, 0)
     _assert_same(a, b)
+
+
+@cuda_required
+@kt_required
+@pytest.mark.parametrize("ctrl_on", [False, True])
+@pytest.mark.parametrize("cold_source", ["slab", "file"])
+def test_reset_restore_reads_the_cold_source(tmp_path, monkeypatch, cold_source, ctrl_on):
+    """The restore job stages the cold-tier blocks it brings back from the selected cold source; reset with
+    either source equals the fresh executor (state now, and the same future)."""
+    monkeypatch.setenv("SGLANG_PRISM_REPLAN_COLD_SOURCE", cold_source)
+    a, b = _pair(tmp_path, monkeypatch, ctrl_on, False)
+    assert a.rp.cold_source == cold_source == b.rp.cold_source, a.rp.cold_source_reason
+    _assert_same(a, b)
+    _sequence(a, 400, {2: (6,), 6: (3, 7)}, 2 * tc.W + 1)   # content ends at (3, 7): the fill's 2, 4 are gone
+    a.rp.log_path = str(tmp_path / "replan_a.jsonl")
+    out = a.rt.reset_state()
+    r = out["replan"]
+    n_cold = len(LAYERS) * g.E * len(P)                  # block 4 of every expert, layer and projection
+    assert r["cold_source"] == cold_source and out["replan_status"]["cold_source"] == cold_source
+    assert r["adds"] == 2 * n_cold and r["removes"] == 2 * n_cold
+    assert r["from_cold_slab"] == (n_cold if cold_source == "slab" else 0)
+    assert 0 < r["cold_bytes"] < r["h2d_bytes"]          # block 2 is warm: from the warm store / reader
+    with open(a.rp.log_path) as fh:
+        rows = [json.loads(x) for x in fh if x.strip()]
+    assert rows[-1]["kind"] == "reset" and rows[-1]["from_cold_slab"] == r["from_cold_slab"]
+    _assert_same(a, b)
+    _check_same_future(a, b, seed=8000)
 
 
 @cuda_required

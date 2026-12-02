@@ -8,6 +8,8 @@
   checkpoint (light and default paths, and the load-time fill), the start-up self-check (mismatch -> ERROR +
   fallback to the checkpoint, strict-mode stop), COLD_SOURCE=slab with no usable slab -> start-up error,
   stats row / status fields, configuration parsing.
+* Reset (POST /prism/reset) with the slab source: the restore job reads its cold blocks from the slab, the
+  reset row carries the cold-source fields, and the arena returns bit for bit to a fresh re-planner's.
 """
 from __future__ import annotations
 
@@ -494,6 +496,73 @@ def test_auto_without_slab_uses_file_with_reason(kt_setup, caplog):
         f"[prism] turn re-plan cold source: checkpoint ({rp.cold_source_reason})"]
     rp2 = make_replanner(kt_setup, settings=S(COLD_SOURCE="file"))
     assert rp2.cold_source == "file" and rp2.cold_reader is None and "=file" in rp2.cold_source_reason
+
+
+# ── reset (turn_replan.reset) with the slab source ─────────────────────────
+def _rp_cold_blocks(rp, l, p):
+    t = rp.base_tier[p][l]
+    return [(e, b) for e in range(E) for b in range(t.shape[1]) if t[e, b] == 2]
+
+
+def _set_target(rp, monkeypatch, pick):
+    """The planner's target := pick(cold blocks of (l, p)) for every (l, p)."""
+    def target(f, rp=rp):
+        vals = {p: np.ones((LAYERS, E, K[p] // 32)) for p in P}
+        return ({(l, p): pick(_rp_cold_blocks(rp, l, p))[: rp.cap[p]] for l in range(LAYERS) for p in P}, 0.0, vals)
+    monkeypatch.setattr(rp, "plan_target", target)
+
+
+def _fill_and_mark(rp, monkeypatch, pick):
+    """_initial_fill (start_job + apply + mark_load_state) toward pick(cold blocks of (l, p))."""
+    _set_target(rp, monkeypatch, pick)
+    rp._initial_fill()
+    assert rp.load_fill == "ok" and rp._load_content is not None
+
+
+def _arena_bytes(rp):
+    return {(l, p): tuple(getattr(rp.arenas[l][p], f).clone() for f in ("codes", "scales", "row_off", "k_index"))
+            for l in range(LAYERS) for p in P}
+
+
+@pytest.mark.parametrize("src", ["slab", "file"])
+def test_reset_restores_load_state_from_the_cold_source(kt_setup, monkeypatch, src):
+    """Load fill = the even cold blocks; a job then moves to the odd ones; reset() must bring the even ones back
+    (all cold: every add of the restore reads the selected source) and equal a fresh re-planner bit for bit."""
+    fresh = make_replanner(kt_setup, settings=S(COLD_SOURCE=src))
+    _fill_and_mark(fresh, monkeypatch, lambda eb: eb[0::2])
+    want = _arena_bytes(fresh)
+
+    rp = make_replanner(kt_setup, settings=S(COLD_SOURCE=src))
+    assert rp.cold_source == src
+    _fill_and_mark(rp, monkeypatch, lambda eb: eb[0::2])
+    # a later "turn" replaces the whole fill by the odd cold blocks (explicit job: a solved job keeps resident
+    # blocks while they fit, so it would not remove the fill's)
+    job = tr.Job(seq=rp._seq + 1, t_start=0.0, cold_source=rp.cold_source)
+    rp._seq += 1
+    nstage = {p: 0 for p in P}
+    for l in range(LAYERS):
+        for p in P:
+            tgt = _rp_cold_blocks(rp, l, p)[1::2][: rp.cap[p]]
+            cur = set(rp.arenas[l][p].content)
+            job.target[(l, p)] = tgt
+            job.removes[(l, p)] = sorted(cur - set(tgt))
+            job.adds[(l, p)] = [(e, b, nstage[p] + i) for i, (e, b) in enumerate(sorted(set(tgt) - cur))]
+            nstage[p] += len(job.adds[(l, p)])
+    job.staged = rp._staging_views(nstage, False)
+    rp._stage_torch(job)
+    row = rp.apply_job(job)
+    assert row["adds"] > 0 and row["removes"] > 0 and row["cold_source"] == src
+    assert all(not set(rp._load_content[k]) & set(rp.arenas[k[0]][k[1]].content) for k in want)
+
+    info = rp.reset()
+    assert info["kind"] == "reset" and info["adds"] > 0
+    assert info["cold_source"] == src and rp.status()["cold_source"] == src
+    assert info["cold_bytes"] == info["h2d_bytes"] > 0          # every restored block is a cold-tier block
+    assert info["from_cold_slab"] == (info["adds"] if src == "slab" else 0)
+    got = _arena_bytes(rp)
+    for k in want:
+        for a, b, f in zip(want[k], got[k], ("codes", "scales", "row_off", "k_index")):
+            assert torch.equal(a, b), (k, f)
 
 
 # ── configuration ──────────────────────────────────────────────────────────
