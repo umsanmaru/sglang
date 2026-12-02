@@ -223,7 +223,7 @@ class PrismRuntime:
                 cfg.replan_asset, cfg.replan_ckpt, device, budget_bytes=cfg.replan_gb * 2 ** 30,
                 num_layers=d.num_layers, num_experts=d.num_experts, top_k=d.top_k,
                 hidden=d.hidden_size, inter=d.intermediate_size, n0=cfg.replan_prior_tokens,
-                log_path=cfg.replan_log, fmt=self.fmt, enabled=True)
+                log_path=cfg.replan_log, fmt=self.fmt, enabled=True, settings=cfg.replan_settings())
             self._replan.turn_enabled = cfg.replan_turn
             self._replan.max_jobs = cfg.replan_max_jobs
             self._replan.dump_path = cfg.replan_dump
