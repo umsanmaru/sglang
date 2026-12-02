@@ -89,6 +89,11 @@ class PrismRuntime:
         self._resources = None
         self._cold = None
         self._executor = None
+        self._flag_monitor = None
+        # which CPU-expert dispatch graph decode uses: "flag_sync" | "host_nodes" | "none" (no kt);
+        # None until the executor is built. Recorded for benchmarks (flag_sync_setup.py).
+        self.cold_dispatch: Optional[str] = None
+        self.flag_sync_fallback_reason: Optional[str] = None
 
     def _warn_unbuilt_kernels(self) -> None:
         """Plan pre-check, warn only: kernel entries this plan can reach that are not built."""
@@ -158,10 +163,28 @@ class PrismRuntime:
                 from sglang.srt.layers.moe.prism.turn_replan import install_decode_hook as _rp_hook
 
                 _rp_hook(replan)
+            cold = self.cold() if (self.has_cold or
+                                   (self.has_warm and self._bindings.warm_kt_enabled(self.fmt))) else None
+            cfg = self._bindings.config()
+            flag_sync = False
+            if cfg.flag_sync and cold is not None:
+                if cold.flag_sync_on:           # started by an earlier, failed executor init
+                    flag_sync = True
+                else:
+                    # env-gated (default off): graph decode joins kt through stream memops and a pinned
+                    # busy-polling coordinator instead of host nodes (kt cpu_backend/flag_sync.h). A
+                    # start-up probe decides; on failure: one warning, host-node path (flag_sync_setup.py)
+                    from sglang.srt.layers.moe.prism.runtime.flag_sync_setup import setup_flag_sync
+
+                    st = setup_flag_sync(cold, cfg, device, log=logger)
+                    flag_sync = st.dispatch == "flag_sync"
+                    self._flag_monitor = st.monitor
+                    self.flag_sync_fallback_reason = st.reason or None
+            self.cold_dispatch = ("flag_sync" if flag_sync else "host_nodes") if cold is not None else "none"
+            logger.info("[prism] cold dispatch: %s", self.cold_dispatch)
             self._executor = PrismExecutor(
                 self.plan, self._resources,
-                self.cold() if (self.has_cold or
-                                (self.has_warm and self._bindings.warm_kt_enabled(self.fmt))) else None,
+                cold,
                 cold_stream=self._bindings.config().cold_stream,
                 capture_mode_fn=self._bindings.capture_mode_fn(),
                 grouped_min_m=self._bindings.config().parse_grouped_min_m(gmin),
@@ -175,6 +198,7 @@ class PrismRuntime:
                 warm_cpu_max_m=self._bindings.config().warm_cpu_max_m(self.fmt.name, PrismExecutor.COLD_GPU_MIN_M),
                 cold_async=self._bindings.config().cold_async,
                 cold_split=self._bindings.config().cold_split,
+                flag_sync=flag_sync,
                 mask_stats=mask_stats,
                 thr_ctrl=self.thr_ctrl,
                 route_stats=route_stats,

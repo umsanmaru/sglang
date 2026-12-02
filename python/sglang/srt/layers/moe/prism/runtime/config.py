@@ -41,6 +41,19 @@ _ENV_COLD_ASYNC = "SGLANG_PRISM_COLD_ASYNC"
 # cold submit/sync host node를 곁 스트림에 얹는다 (P2). graph decode에서
 # sync가 hot/warm 커널 완료를 기다리던 가짜 의존을 끊는다 — 실측 down phase −31%.
 _ENV_COLD_SPLIT = "SGLANG_PRISM_COLD_SPLIT"
+# Flag-sync (kt cpu_backend/flag_sync.h): in graph decode, replace the kt submit/sync host nodes with
+# stream write/wait memops and a busy-polling coordinator thread. 1 = on (default off).
+# Any coordinator error is fatal and shuts the server down (runtime/flag_monitor.py): a kt task exception,
+# or a kt watchdog release (KT_FLAG_TIMEOUT_MS, read by kt, default 10000 ms, 0 = off: a site running or
+# a doorbell unanswered longer than that gets `done` written by the watchdog so the GPU cannot hang; the
+# step's partial is then wrong and the stuck task keeps running, so the server stops instead of serving).
+_ENV_FLAG_SYNC = "SGLANG_PRISM_FLAG_SYNC"
+# CPU the coordinator is pinned to. Unset or "auto" = chosen at start-up (runtime/coord_cpu.py: not a
+# kt worker CPU, not a server CPU or its SMT sibling, idle now); N = pin to CPU N; -1 = unpinned.
+_ENV_FLAG_SYNC_CPU = "SGLANG_PRISM_FLAG_SYNC_CPU"
+# Busy-poll this long after the last doorbell, then poll with short sleeps (idle server = idle core).
+_ENV_FLAG_SYNC_SPIN_US = "SGLANG_PRISM_FLAG_SYNC_SPIN_US"
+_ENV_FLAG_SYNC_SLEEP_US = "SGLANG_PRISM_FLAG_SYNC_SLEEP_US"
 # 로딩 훅(process_weights_after_loading)의 torch intra-op 스레드 수. model_runner가
 # load_model 진입부에서 전역 1로 고정하는데(평범한 로딩의 memcpy 스레드 경합 방지),
 # prism의 훅은 memcpy가 아니라 층당 3.4 GB를 훑는 K-슬라이스 repack이라 그 값이
@@ -187,6 +200,26 @@ class PrismEnvConfig:
     @property
     def cold_split(self) -> bool:
         return self.env.get(_ENV_COLD_SPLIT) == "1"
+
+    @property
+    def flag_sync(self) -> bool:
+        return self.env.get(_ENV_FLAG_SYNC) == "1"
+
+    @property
+    def flag_sync_cpu(self) -> int | None:
+        """None = choose automatically (unset, empty or "auto"); -1 = unpinned; N = CPU N."""
+        raw = self.env.get(_ENV_FLAG_SYNC_CPU, "").strip()
+        if raw.lower() in ("", "auto"):
+            return None
+        return int(raw)
+
+    @property
+    def flag_sync_spin_us(self) -> int:
+        return int(self.env.get(_ENV_FLAG_SYNC_SPIN_US, "50000"))
+
+    @property
+    def flag_sync_sleep_us(self) -> int:
+        return int(self.env.get(_ENV_FLAG_SYNC_SLEEP_US, "50"))
 
     @property
     def mask_stats_path(self) -> str | None:

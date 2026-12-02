@@ -23,6 +23,7 @@ def test_constructor_is_lazy_and_retains_legacy_type(monkeypatch):
     assert runtime._resources is runtime._cold is runtime._executor is None
     assert runtime.activation is runtime.routed_scaling_factor is None
     assert not runtime.has_cold and not runtime.has_warm
+    assert runtime.cold_dispatch is None and runtime.flag_sync_fallback_reason is None
 
 
 def test_cached_objects_skip_all_initialization(monkeypatch):

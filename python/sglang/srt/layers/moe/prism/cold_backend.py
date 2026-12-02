@@ -403,3 +403,69 @@ class KtColdBackend:
             self.cpuinfer.sync()
         else:
             self.cpuinfer.sync_with_cuda_stream(cuda_stream)
+
+    # ── flag-sync (kt cpu_backend/flag_sync.h): host-node-free decode handshake ──
+    # A "site" is the fixed list of kt tasks of one phase (cold and/or warm instance). The executor
+    # registers it once (at capture), then rings it with a stream write memop and joins with a stream
+    # wait memop; a pinned coordinator thread runs the tasks inline. No cudaLaunchHostFunc.
+    def flag_sync_start(self, coord_cpu: int = -1, spin_us: int = 50000, idle_sleep_us: int = 50,
+                        device_flags: bool = True) -> None:
+        if not hasattr(self.cpuinfer, "flag_sync_start"):
+            raise RuntimeError("SGLANG_PRISM_FLAG_SYNC=1 needs a kt_kernel built with flag-sync "
+                               "(ktransformers perf/host-sync)")
+        if device_flags:
+            # the flag words are cuMemHostAlloc'ed in the context current on this thread: make sure it is
+            # torch's primary context (a runtime call makes it current)
+            torch.cuda.synchronize()
+        self.cpuinfer.flag_sync_start(int(coord_cpu), int(spin_us), int(idle_sleep_us), bool(device_flags))
+
+    def flag_sync_probe(self, timeout_ms: int = 3000) -> str:
+        """One real GPU round trip through the running coordinator (kt FlagSync::probe_device), bounded by
+        timeout_ms. "" = flag-sync works on this GPU/driver, else the reason. Never leaves a wait pending."""
+        f = getattr(self.cpuinfer, "flag_probe", None)
+        if f is None:
+            return "this kt_kernel build has no flag-sync start-up probe (needs ktransformers perf/host-sync)"
+        return str(f(int(timeout_ms)))
+
+    def flag_sync_stop(self) -> None:
+        f = getattr(self.cpuinfer, "flag_sync_stop", None)
+        if f is not None:
+            f()
+
+    @property
+    def flag_sync_on(self) -> bool:
+        f = getattr(self.cpuinfer, "flag_sync_running", None)
+        return bool(f is not None and f())
+
+    def task(self, phase: str, layer_idx: int, qlen_ptr: int, k: int, expert_ids_ptr: int,
+             in_ptr: int, out_ptr: int, weights_ptr: int = 0, warm: bool = False):
+        """(fn, args) kt task of one phase ("gateup" | "down"), not submitted."""
+        w = self._warm_wrappers[layer_idx] if warm else self._wrapper(layer_idx)
+        make = w.forward_gateup_task if phase == "gateup" else w.forward_down_task
+        return make(qlen_ptr, k, expert_ids_ptr, in_ptr, out_ptr, weights_ptr)
+
+    def flag_register(self, tasks) -> int:
+        return int(self.cpuinfer.flag_register_site(list(tasks)))
+
+    def flag_signal(self, cuda_stream: int, site: int) -> None:
+        self.cpuinfer.flag_signal(cuda_stream, site)
+
+    def flag_wait(self, cuda_stream: int, site: int) -> None:
+        self.cpuinfer.flag_wait(cuda_stream, site)
+
+    def flag_check(self) -> None:
+        """Raise if the coordinator hit a task error since the last check (its partial was undefined)."""
+        err = self.cpuinfer.flag_take_error()
+        if err:
+            n = ""
+            stats = getattr(self.cpuinfer, "flag_stats", None)
+            if stats is not None:
+                try:
+                    n = f" ({int(stats()[1])} error(s) so far)"
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"prism flag-sync: the kt coordinator reported an error{n}: {err}. The CPU expert partials "
+                f"of at least one graph decode step were undefined, so output since the last check may be "
+                f"wrong; stopping instead of serving it. Restart the server (SGLANG_PRISM_FLAG_SYNC=0 uses "
+                f"the host-node path).")

@@ -114,6 +114,9 @@ def build_executor(plan, w13, w2, cold_gpu_view=False, warm_kt=False, **executor
             cold.load_layer(0, prepared.cold, prepared.thr)
         if prepared.warm_kt is not None:
             cold.load_warm_layer(0, prepared.warm_kt, prepared.thr, local_node=0)
+        if executor_kwargs.get("flag_sync"):
+            # flag-sync (kt flag_sync.h) needs its coordinator running before the executor is built
+            cold.flag_sync_start(-1, 50000, 50)
     spec = ResourceSpec.from_plan(plan, max_tokens=MAX_TOKENS, device=torch.device("cuda"))
     res = ExecutionResources(spec)
     ex = PrismExecutor(plan, res, cold, **executor_kwargs)
