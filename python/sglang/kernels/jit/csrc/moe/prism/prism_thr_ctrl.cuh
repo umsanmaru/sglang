@@ -14,17 +14,18 @@ namespace sglang {
 namespace {
 
 // Online threshold controller step for one layer (driver: srt/layers/moe/prism/thr_ctrl.py).
-// Launched once per masked decode step after the layer's rejoin, so the GPU warm kernels, the
-// delta-tier kernels and the kt cold job of this step have finished adding to their counters.
+// Launched once per masked decode step after the layer's rejoin, so the GPU warm kernels and the
+// kt cold job of this step have finished adding to their counters.
 // Every `window` steps it turns the window's mask counts into a realized full-K sparsity d per
 // proj, updates alpha <- clamp(alpha * (1 - mu * (d - target))), and rewrites both live threshold
 // tables as calib * alpha (the host table kt reads as max(calib * alpha, host_floor) when
 // host_floor > 0: the turn re-plan's kt threshold floor). Single block: the token counter needs no
 // cross-block agreement, and the table rewrite only happens once per window.
 //
-// Counts (turn re-plan, thr_ctrl.py docstring): kept = GPU + kt + delta-tier kept; total = GPU +
-// kt total + skip_ctr. skip_ctr adds, every step, skip_units[p][e] for each routed expert e: the
-// mask units of promoted rows whose static tier skips e entirely, so it does not count them.
+// Turn re-plan (thr_ctrl.py docstring): promoted rows count like hot rows, in neither kept nor
+// total. Their static tier still scans them (NaN score, never kept) unless it skips the expert, so
+// total = GPU + kt total - prom_ctr, where prom_ctr adds, every step, prom_units[p][e] for each
+// routed expert e: the mask units of e's promoted rows that a static tier scanned this step.
 constexpr int kProj = 3;  // gate, up, down; the order shared with thr_ctrl.py and kt keep_ctr
 constexpr int kThreads = 256;
 
@@ -36,30 +37,30 @@ struct CtrlParams {
   float target[kProj];
   double units_per_token[kProj];  // full-K mask units per decode token: top_k * K (/2 for pairs)
   float host_floor;               // > 0: live_host = max(calib * alpha, host_floor)
-  long long n_ids;                // routed (token, slot) ids of this step; 0 = no skip units
-  long long skip_e;               // experts per row of skip_units
+  long long n_ids;                // routed (token, slot) ids of this step; 0 = no promoted units
+  long long prom_e;               // experts per row of prom_units
 };
 
 template <class IdxT>
 __global__ void prism_thr_ctrl_step(
     float* __restrict__ live_dev, const float* __restrict__ calib_dev, float* live_host,
     const long long* __restrict__ gpu_ctr, const long long* cpu_ctr,
-    const long long* __restrict__ delta_ctr, long long* __restrict__ skip_ctr,
-    const long long* __restrict__ skip_units, const IdxT* __restrict__ ids,
+    long long* __restrict__ prom_ctr, const long long* __restrict__ prom_units,
+    const IdxT* __restrict__ ids,
     long long* __restrict__ snap, long long* __restrict__ tokens, float* __restrict__ alpha,
     float* log, long long* windows_host, CtrlParams prm) {
   __shared__ long long s_t;
   __shared__ float s_alpha[kProj];
   if (threadIdx.x == 0) s_t = ++tokens[0];
   if (threadIdx.x < kProj && prm.n_ids > 0) {
-    // Every step, before the window check: this step's units of rows no static tier scanned.
+    // Every step, before the window check: this step's scanned units of promoted rows.
     const int p = threadIdx.x;
     long long add = 0;
     for (long long j = 0; j < prm.n_ids; ++j) {
       const long long e = static_cast<long long>(ids[j]);
-      if (e >= 0 && e < prm.skip_e) add += skip_units[p * prm.skip_e + e];
+      if (e >= 0 && e < prm.prom_e) add += prom_units[p * prm.prom_e + e];
     }
-    skip_ctr[p] += add;
+    prom_ctr[p] += add;
   }
   __syncthreads();
   const long long t = s_t;
@@ -68,8 +69,8 @@ __global__ void prism_thr_ctrl_step(
   if (threadIdx.x < kProj) {
     const int p = threadIdx.x;
     // cpu_ctr is host memory written by the kt job between launches; __ldcv skips stale cache lines.
-    const long long kept = gpu_ctr[2 * p] + __ldcv(cpu_ctr + 2 * p) + delta_ctr[2 * p];
-    const long long total = gpu_ctr[2 * p + 1] + __ldcv(cpu_ctr + 2 * p + 1) + skip_ctr[p];
+    const long long kept = gpu_ctr[2 * p] + __ldcv(cpu_ctr + 2 * p);
+    const long long total = gpu_ctr[2 * p + 1] + __ldcv(cpu_ctr + 2 * p + 1) - prom_ctr[p];
     const long long d_kept = kept - snap[2 * p];
     const long long d_total = total - snap[2 * p + 1];
     snap[2 * p] = kept;
@@ -106,8 +107,8 @@ __global__ void prism_thr_ctrl_step(
 
 void thr_ctrl_step(
     tvm::ffi::TensorView live_dev, tvm::ffi::TensorView calib_dev, tvm::ffi::TensorView live_host,
-    tvm::ffi::TensorView gpu_ctr, tvm::ffi::TensorView cpu_ctr, tvm::ffi::TensorView delta_ctr,
-    tvm::ffi::TensorView skip_ctr, tvm::ffi::TensorView skip_units, tvm::ffi::TensorView ids,
+    tvm::ffi::TensorView gpu_ctr, tvm::ffi::TensorView cpu_ctr, tvm::ffi::TensorView prom_ctr,
+    tvm::ffi::TensorView prom_units, tvm::ffi::TensorView ids,
     tvm::ffi::TensorView snap, tvm::ffi::TensorView tokens, tvm::ffi::TensorView alpha,
     tvm::ffi::TensorView log, tvm::ffi::TensorView windows_host, int64_t window, double mu,
     double alpha_min, double alpha_max, double target_gate, double target_up, double target_down,
@@ -123,8 +124,7 @@ void thr_ctrl_step(
   TensorMatcher({kProj, E, Ng}).with_dtype<float>().with_device<kDLCPU, kDLCUDAHost>().verify(live_host);
   TensorMatcher({kProj, 2}).with_dtype<int64_t>().with_device(cuda_device).verify(gpu_ctr);
   TensorMatcher({kProj, 2}).with_dtype<int64_t>().with_device<kDLCPU, kDLCUDAHost>().verify(cpu_ctr);
-  TensorMatcher({kProj, 2}).with_dtype<int64_t>().with_device(cuda_device).verify(delta_ctr);
-  TensorMatcher({kProj}).with_dtype<int64_t>().with_device(cuda_device).verify(skip_ctr);
+  TensorMatcher({kProj}).with_dtype<int64_t>().with_device(cuda_device).verify(prom_ctr);
   TensorMatcher({kProj, 2}).with_dtype<int64_t>().with_device(cuda_device).verify(snap);
   TensorMatcher({1}).with_dtype<int64_t>().with_device(cuda_device).verify(tokens);
   TensorMatcher({kProj}).with_dtype<float>().with_device(cuda_device).verify(alpha);
@@ -135,15 +135,15 @@ void thr_ctrl_step(
                "thr_ctrl_step: bad alpha range [", alpha_min, ", ", alpha_max, "]");
   RuntimeCheck(host_floor >= 0.0, "thr_ctrl_step: host_floor must be >= 0, got ", host_floor);
 
-  // Skip units (turn re-plan) are optional: an empty skip_units or ids tensor turns them off.
-  long long n_ids = 0, skip_e = 0;
-  if (skip_units.numel() > 0 && ids.numel() > 0) {
-    auto Es = SymbolicSize{"skip_experts"};
+  // Promoted units (turn re-plan) are optional: an empty prom_units or ids tensor turns them off.
+  long long n_ids = 0, prom_e = 0;
+  if (prom_units.numel() > 0 && ids.numel() > 0) {
+    auto Es = SymbolicSize{"prom_experts"};
     auto Ni = SymbolicSize{"n_ids"};
-    TensorMatcher({kProj, Es}).with_dtype<int64_t>().with_device(cuda_device).verify(skip_units);
+    TensorMatcher({kProj, Es}).with_dtype<int64_t>().with_device(cuda_device).verify(prom_units);
     TensorMatcher({Ni}).with_dtype<int32_t, int64_t>().with_device(cuda_device).verify(ids);
     n_ids = Ni.unwrap();
-    skip_e = Es.unwrap();
+    prom_e = Es.unwrap();
   }
 
   CtrlParams prm{};
@@ -161,7 +161,7 @@ void thr_ctrl_step(
   prm.units_per_token[2] = units_down;
   prm.host_floor = static_cast<float>(host_floor);
   prm.n_ids = n_ids;
-  prm.skip_e = skip_e;
+  prm.prom_e = prom_e;
 
   auto launch = [&](auto idx_tag) {
     using IdxT = typename decltype(idx_tag)::type;
@@ -169,8 +169,8 @@ void thr_ctrl_step(
         prism_thr_ctrl_step<IdxT>, static_cast<float*>(live_dev.data_ptr()),
         static_cast<const float*>(calib_dev.data_ptr()), static_cast<float*>(live_host.data_ptr()),
         static_cast<const long long*>(gpu_ctr.data_ptr()), static_cast<const long long*>(cpu_ctr.data_ptr()),
-        static_cast<const long long*>(delta_ctr.data_ptr()), static_cast<long long*>(skip_ctr.data_ptr()),
-        n_ids > 0 ? static_cast<const long long*>(skip_units.data_ptr()) : nullptr,
+        static_cast<long long*>(prom_ctr.data_ptr()),
+        n_ids > 0 ? static_cast<const long long*>(prom_units.data_ptr()) : nullptr,
         n_ids > 0 ? static_cast<const IdxT*>(ids.data_ptr()) : nullptr,
         static_cast<long long*>(snap.data_ptr()), static_cast<long long*>(tokens.data_ptr()),
         static_cast<float*>(alpha.data_ptr()), static_cast<float*>(log.data_ptr()),

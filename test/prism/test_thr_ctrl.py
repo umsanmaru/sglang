@@ -98,10 +98,10 @@ def test_step_moves_alpha_by_full_k_window_deltas():
 
 @cuda_required
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
-def test_step_adds_delta_kept_and_skip_units_and_keeps_the_host_floor(ids_dtype):
-    """Turn re-plan counts: kept = GPU + kt + delta kept, total = GPU + kt + skip units of the routed
-    experts (added every step, not only at the boundary); delta totals are ignored.  The host table
-    becomes max(calib * alpha, floor) at every rewrite (alpha < 1 and > 1), the device table
+def test_step_takes_promoted_units_off_total_and_keeps_the_host_floor(ids_dtype):
+    """Turn re-plan counts: promoted rows count like hot rows, so total = GPU + kt total - the promoted
+    units of the routed experts (added every step, not only at the boundary); kept = GPU + kt kept.  The
+    host table becomes max(calib * alpha, floor) at every rewrite (alpha < 1 and > 1), the device table
     calib * alpha; both carry the extra dummy-expert row E."""
     W, MU, FLOOR = 2, 2.0, 1e-18
     ctrl = ThresholdController(make_plan(window=W, mu=MU))
@@ -113,61 +113,59 @@ def test_step_adds_delta_kept_and_skip_units_and_keeps_the_host_floor(ids_dtype)
     assert s.device_table(Proj.GATE).data_ptr() == s.device_table_ext(Proj.GATE).data_ptr()
     assert s.device_table(Proj.DOWN).shape == (E, NG) and s.device_table_ext(Proj.DOWN).shape == (E + 1, NG)
     assert all(t.is_contiguous() and t.shape == (E, NG) for t in s.host_tables().values())
-    skip = s.attach_replan(FLOOR)
+    prom = s.attach_replan(FLOOR)
+    assert prom.shape == (3, E) and not prom.any()
     assert float(s.live_host[:, :, 0].min()) == pytest.approx(FLOOR)
     assert float(s.live_dev[:, :, 0].abs().max()) == 0.0
-    skip.copy_(torch.tensor([[8, 0, 16, 0], [0, 0, 0, 0], [0, 24, 0, 0]], device="cuda"))
+    prom.copy_(torch.tensor([[8, 0, 16, 0], [0, 0, 0, 0], [0, 24, 0, 0]], device="cuda"))
     full = W * TOPK * K // 2
     ids = [torch.tensor([[0, 2]], dtype=ids_dtype, device="cuda"),
            torch.tensor([[2, 1]], dtype=ids_dtype, device="cuda")]
 
-    def window(gpu, cpu, delta, delta_total):
+    def window(gpu, cpu):
         for t in range(W):
             if t == 0:
                 s.gpu_ctr += torch.tensor(gpu, device="cuda")
                 s.cpu_ctr += torch.tensor(cpu)
-                s.delta_ctr[:, 0] += torch.tensor(delta, device="cuda")
-                s.delta_ctr[:, 1] += delta_total
             ctrl.step(0, ids[t])
         torch.cuda.synchronize()
 
-    # Window 1 (full = 128 units per proj): skip units gate 8 + 16 (step 1) + 16 + 0 (step 2) = 40,
-    # down 0 + 24 = 24.
+    # Window 1 (full = 128 units per proj): promoted units gate 8 + 16 (step 1) + 16 + 0 (step 2) = 40,
+    # down 0 + 24 = 24 -- scanned by the static tiers (in their totals), never kept.
     gpu = [[20, 60], [100, 128], [10, 64]]
     cpu = [[10, 28], [0, 0], [5, 40]]
-    delta = [4, 0, 3]
-    window(gpu, cpu, delta, delta_total=10 ** 6)
-    skip_sum = [40, 0, 24]
-    d = [((gpu[i][1] + cpu[i][1] + skip_sum[i]) - (gpu[i][0] + cpu[i][0] + delta[i])) / full for i in range(3)]
+    window(gpu, cpu)
+    prom_sum = [40, 0, 24]
+    d = [((gpu[i][1] + cpu[i][1] - prom_sum[i]) - (gpu[i][0] + cpu[i][0])) / full for i in range(3)]
     alpha = [_alpha(1.0, d[i], MU) for i in range(3)]
-    assert s.skip_ctr.tolist() == skip_sum
+    assert s.prom_ctr.tolist() == prom_sum
     assert s.alpha.tolist() == pytest.approx(alpha, rel=1e-6)
     assert [w[p.value]["sparsity"] for p in PROJ_ORDER for w in ctrl.report()[0]["windows"]] == \
         pytest.approx(d, rel=1e-6)
-    assert alpha[0] < 1.0 < alpha[1]            # floor checked under both directions
+    assert alpha[2] < 1.0 < alpha[0]            # floor checked under both directions
     expect = s.calib_dev * s.alpha.view(3, 1, 1)
     assert torch.equal(s.live_dev, expect)
     assert torch.equal(s.live_host, expect.cpu().clamp(min=FLOOR))
     assert float(s.live_host[:, :, 0].min()) == pytest.approx(FLOOR)
-    # Window 2: nothing counted at all but skip units -> d from skips alone; floor survives again.
-    window([[0, 0]] * 3, [[0, 0]] * 3, [0, 0, 0], delta_total=0)
-    d2 = [40 / full, float("nan"), 24 / full]
-    assert math.isnan(ctrl.report()[0]["windows"][1]["up"]["sparsity"])
-    alpha = [_alpha(alpha[0], d2[0], MU), alpha[1], _alpha(alpha[2], d2[2], MU)]
+    # Window 2: the static tiers scanned only promoted rows (every host row promoted): d_total = 0 for
+    # every proj -> no sparsity defined, alpha unchanged; the floor survives the rewrite.
+    window([[0, 40], [0, 0], [0, 24]], [[0, 0]] * 3)
+    assert s.prom_ctr.tolist() == [80, 0, 48]
+    assert all(math.isnan(ctrl.report()[0]["windows"][1][p.value]["sparsity"]) for p in PROJ_ORDER)
     assert s.alpha.tolist() == pytest.approx(alpha, rel=1e-6)
     assert torch.equal(s.live_host, (s.calib_dev * s.alpha.view(3, 1, 1)).cpu().clamp(min=FLOOR))
 
 
 @cuda_required
 def test_step_without_replan_ignores_ids_and_floor():
-    """No re-plan attached: no skip units, no floor, ids not needed (the default path is unchanged)."""
+    """No re-plan attached: no promoted units, no floor, ids not needed (the default path is unchanged)."""
     ctrl = ThresholdController(make_plan(window=1, mu=1.0))
     calib = {p: torch.zeros(E, NG) for p in PROJ_ORDER}
     s = ctrl.register_layer(0, calib, torch.device("cuda"))
     s.gpu_ctr += torch.tensor([[1, 4], [1, 4], [1, 4]], device="cuda")
     ctrl.step(0)
     torch.cuda.synchronize()
-    assert int(s.windows_host[0]) == 1 and s.skip_ctr.tolist() == [0, 0, 0]
+    assert int(s.windows_host[0]) == 1 and s.prom_ctr.tolist() == [0, 0, 0]
     assert float(s.live_host.abs().max()) == 0.0
 
 

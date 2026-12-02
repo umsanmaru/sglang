@@ -14,19 +14,20 @@ alpha <- clamp(alpha * (1 - mu * (d - p))), and rewrites both live tables from t
 
 With the turn re-plan (turn_replan.py)
 --------------------------------------
-The controller's target is the full-K sparsity of the *mask decision*, wherever a row is computed:
-moving a row into the delta tier must not change what the controller sees.  So, per layer:
+Rows the re-plan promotes into its delta tier are hot rows: computed densely, never masked, and
+counted exactly like the base hot rows, i.e. in neither ``kept`` nor ``total`` (the denominator is
+full K either way).  So for the same inputs the controller sees the counts of a static plan in which
+the promoted rows are hot.  With rows promoted it therefore sees fewer masked rows than without
+re-plan and raises alpha on the remaining warm/cold rows to hold the budget p, as it would for a
+plan with a larger hot tier.  If the promoted share is so large that the host (warm + cold) share
+of K is below p, p is unreachable and alpha climbs to alpha_max (the same warning as
+_warn_unreachable gives for a static hot tier); if a window has no host rows at all, alpha stays.
 
-* The delta tier is a sparse tier: it masks its rows with the same live device table, the same
-  router-weight budget and its rows' original scores (copied from the static tier at promotion), so
-  a promoted row is kept exactly when its static tier would have kept it.  It counts into
-  ``delta_ctr``, of which only ``kept`` is used.
 * A static tier still scans its promoted rows (NaN score: never kept) and counts them in its
-  ``total``, so every row is in ``total`` exactly once -- except rows of an expert the static tier
-  skips entirely (warm dummy id, kt expert mask).  For those the re-planner keeps ``skip_units``
-  [3, E] (mask units per routed expert) and the step kernel adds them to ``skip_ctr`` every step.
-  kept = GPU + kt + delta kept, total = GPU + kt total + skip_ctr: the same counts as without
-  re-plan, so alpha follows the same trajectory for the same inputs.
+  ``total`` -- unless it skips the expert entirely (warm dummy id, kt expert mask), then it counts
+  nothing for it.  The re-planner keeps ``prom_units`` [3, E]: per expert, the mask units of its
+  promoted rows that a static tier still scans.  The step kernel adds them for the routed experts
+  to ``prom_ctr`` every step and uses total = GPU + kt total - prom_ctr.
 * kt keeps a pair when ``max(e, 0) >= thr^2`` (NaN -> 0), so the re-planner needs kt's thresholds
   >= THR_FLOOR.  The floor is a property of the kt table, not of the calibration: ``host_floor``
   makes the kernel write the host table as max(calib * alpha, host_floor) on every rewrite (the
@@ -72,10 +73,9 @@ class LayerThresholdState:
         self.live_host = calib.pin_memory()  # read by kt; written by the step kernel through UVA
         self.gpu_ctr = torch.zeros(3, 2, dtype=torch.int64, device=device)
         self.cpu_ctr = torch.zeros(3, 2, dtype=torch.int64).pin_memory()
-        # Turn re-plan (module docstring): delta-tier counts (kept used), per-step skipped units.
-        self.delta_ctr = torch.zeros(3, 2, dtype=torch.int64, device=device)
-        self.skip_ctr = torch.zeros(3, dtype=torch.int64, device=device)
-        self.skip_units: Optional[torch.Tensor] = None  # [3, E] int64 device, set by attach_replan
+        # Turn re-plan (module docstring): scanned units of promoted rows, accumulated per step.
+        self.prom_ctr = torch.zeros(3, dtype=torch.int64, device=device)
+        self.prom_units: Optional[torch.Tensor] = None  # [3, E] int64 device, set by attach_replan
         self.host_floor = 0.0
         self._none_i64 = torch.empty(0, dtype=torch.int64, device=device)
         self.snap = torch.zeros(3, 2, dtype=torch.int64, device=device)
@@ -102,22 +102,19 @@ class LayerThresholdState:
     def gpu_counter(self, proj: Proj) -> torch.Tensor:
         return self.gpu_ctr[PROJ_ORDER.index(proj)]
 
-    def delta_counter(self, proj: Proj) -> torch.Tensor:
-        return self.delta_ctr[PROJ_ORDER.index(proj)]
-
     def attach_replan(self, host_floor: float) -> torch.Tensor:
         """The turn re-plan serves this layer: every host-table rewrite keeps kt's thresholds
-        >= host_floor (also applied now), and the returned skip_units [3, E] (zeros; the
-        re-planner writes it, stream-ordered with its expert skip masks) is added per step."""
+        >= host_floor (also applied now), and the returned prom_units [3, E] (zeros; the
+        re-planner writes it with every placement change) is taken off total per step."""
         if host_floor < 0:
             raise ValueError(f"thr_ctrl: host_floor must be >= 0, got {host_floor}")
         self.host_floor = float(host_floor)
         if host_floor > 0:
             self.live_host.clamp_(min=float(host_floor))
-        if self.skip_units is None:
-            self.skip_units = torch.zeros(3, self.num_experts, dtype=torch.int64,
+        if self.prom_units is None:
+            self.prom_units = torch.zeros(3, self.num_experts, dtype=torch.int64,
                                           device=self.gpu_ctr.device)
-        return self.skip_units
+        return self.prom_units
 
 
 class ThresholdController:
@@ -154,20 +151,20 @@ class ThresholdController:
 
     def step(self, layer_idx: int, topk_ids: Optional[torch.Tensor] = None) -> None:
         """One masked decode step of this layer; call it on the stream after the layer's rejoin.
-        topk_ids (this step's routed experts) is required once the re-plan attached skip units."""
+        topk_ids (this step's routed experts) is required once the re-plan attached prom_units."""
         from sglang.kernels.ops.moe.prism.thr_ctrl import thr_ctrl_step
 
         s = self._layers[layer_idx]
-        if s.skip_units is not None:
+        if s.prom_units is not None:
             if topk_ids is None:
-                raise ValueError(f"thr_ctrl layer {layer_idx}: re-plan skip units need topk_ids")
-            skip, ids = s.skip_units, topk_ids.reshape(-1)
+                raise ValueError(f"thr_ctrl layer {layer_idx}: re-plan promoted units need topk_ids")
+            prom, ids = s.prom_units, topk_ids.reshape(-1)
         else:
-            skip, ids = s._none_i64, s._none_i64
+            prom, ids = s._none_i64, s._none_i64
         thr_ctrl_step(
             live_dev=s.live_dev, calib_dev=s.calib_dev, live_host=s.live_host,
-            gpu_ctr=s.gpu_ctr, cpu_ctr=s.cpu_ctr, delta_ctr=s.delta_ctr, skip_ctr=s.skip_ctr,
-            skip_units=skip, ids=ids, snap=s.snap, tokens=s.tokens,
+            gpu_ctr=s.gpu_ctr, cpu_ctr=s.cpu_ctr, prom_ctr=s.prom_ctr,
+            prom_units=prom, ids=ids, snap=s.snap, tokens=s.tokens,
             alpha=s.alpha, log=s.log, windows_host=s.windows_host,
             window=self._ctrl.window, mu=self._ctrl.mu,
             alpha_min=self._ctrl.alpha_min, alpha_max=self._ctrl.alpha_max,
