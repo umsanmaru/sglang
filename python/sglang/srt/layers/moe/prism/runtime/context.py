@@ -162,7 +162,7 @@ class PrismRuntime:
                 replan.recorder = route_stats
                 from sglang.srt.layers.moe.prism.turn_replan import install_decode_hook as _rp_hook
 
-                _rp_hook(replan)
+                _rp_hook(replan)        # raises if the decode pre-replay callback cannot be registered
             cold = self.cold() if (self.has_cold or
                                    (self.has_warm and self._bindings.warm_kt_enabled(self.fmt))) else None
             cfg = self._bindings.config()
@@ -230,6 +230,12 @@ class PrismRuntime:
             if self.has_cold:
                 self.cold().keep_replan_index = True
         return self._replan
+
+    def replan_status(self) -> Optional[dict]:
+        """TurnReplanner.status() (enabled / disabled reason, load-time fill, job counts, last error), or None
+        when the turn re-plan is off or not built yet."""
+        rp = getattr(self, "_replan", None)
+        return None if rp is None else rp.status()
 
     def cold(self):
         if self._cold is None:
