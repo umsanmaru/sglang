@@ -11,6 +11,28 @@ GPU tiers, pinned host for kt), and `step` launches one single-block kernel afte
 Every `window` steps that kernel computes the realized full-K sparsity
 d = (total - kept) / (window * top_k * K units), with hot rows counted as kept, sets
 alpha <- clamp(alpha * (1 - mu * (d - p))), and rewrites both live tables from the calibrated copy.
+
+With the turn re-plan (turn_replan.py)
+--------------------------------------
+The controller's target is the full-K sparsity of the *mask decision*, wherever a row is computed:
+moving a row into the delta tier must not change what the controller sees.  So, per layer:
+
+* The delta tier is a sparse tier: it masks its rows with the same live device table, the same
+  router-weight budget and its rows' original scores (copied from the static tier at promotion), so
+  a promoted row is kept exactly when its static tier would have kept it.  It counts into
+  ``delta_ctr``, of which only ``kept`` is used.
+* A static tier still scans its promoted rows (NaN score: never kept) and counts them in its
+  ``total``, so every row is in ``total`` exactly once -- except rows of an expert the static tier
+  skips entirely (warm dummy id, kt expert mask).  For those the re-planner keeps ``skip_units``
+  [3, E] (mask units per routed expert) and the step kernel adds them to ``skip_ctr`` every step.
+  kept = GPU + kt + delta kept, total = GPU + kt total + skip_ctr: the same counts as without
+  re-plan, so alpha follows the same trajectory for the same inputs.
+* kt keeps a pair when ``max(e, 0) >= thr^2`` (NaN -> 0), so the re-planner needs kt's thresholds
+  >= THR_FLOOR.  The floor is a property of the kt table, not of the calibration: ``host_floor``
+  makes the kernel write the host table as max(calib * alpha, host_floor) on every rewrite (the
+  device table, read by the GPU tiers whose compare is false for NaN, stays calib * alpha).
+* Tables have one extra expert row E (a copy of row E-1): the warm decode tiers of the re-planner
+  give a fully promoted expert the dummy id E, and its kernels read that row (no rows use it).
 """
 
 from __future__ import annotations
@@ -41,12 +63,21 @@ class LayerThresholdState:
     """One layer's controller buffers. Every leading axis of size 3 follows PROJ_ORDER."""
 
     def __init__(self, calib_thr: Mapping[Proj, torch.Tensor], device: torch.device):
-        calib = torch.stack([calib_thr[p].to(torch.float32) for p in PROJ_ORDER]).contiguous()
-        self.calib_dev = calib.to(device)  # [3, E, ng], never written
+        calib = torch.stack([calib_thr[p].to(torch.float32) for p in PROJ_ORDER])
+        self.num_experts = int(calib.shape[1])
+        # Row E: the re-planner's dummy expert id (module docstring); a copy of row E-1.
+        calib = torch.cat([calib, calib[:, -1:]], 1).contiguous()
+        self.calib_dev = calib.to(device)  # [3, E + 1, ng], never written
         self.live_dev = self.calib_dev.clone()  # read by the GPU sparse tiers
         self.live_host = calib.pin_memory()  # read by kt; written by the step kernel through UVA
         self.gpu_ctr = torch.zeros(3, 2, dtype=torch.int64, device=device)
         self.cpu_ctr = torch.zeros(3, 2, dtype=torch.int64).pin_memory()
+        # Turn re-plan (module docstring): delta-tier counts (kept used), per-step skipped units.
+        self.delta_ctr = torch.zeros(3, 2, dtype=torch.int64, device=device)
+        self.skip_ctr = torch.zeros(3, dtype=torch.int64, device=device)
+        self.skip_units: Optional[torch.Tensor] = None  # [3, E] int64 device, set by attach_replan
+        self.host_floor = 0.0
+        self._none_i64 = torch.empty(0, dtype=torch.int64, device=device)
         self.snap = torch.zeros(3, 2, dtype=torch.int64, device=device)
         self.tokens = torch.zeros(1, dtype=torch.int64, device=device)
         self.alpha = torch.ones(3, dtype=torch.float32, device=device)
@@ -56,14 +87,37 @@ class LayerThresholdState:
         self.windows_host = torch.zeros(1, dtype=torch.int64).pin_memory()
 
     def host_tables(self) -> dict[Proj, torch.Tensor]:
-        """Live [E, ng] tables for kt, in place of the calibrated curves."""
-        return {p: self.live_host[i] for i, p in enumerate(PROJ_ORDER)}
+        """Live [E, ng] tables for kt, in place of the calibrated curves (contiguous views)."""
+        E = self.num_experts
+        return {p: self.live_host[i, :E] for i, p in enumerate(PROJ_ORDER)}
 
     def device_table(self, proj: Proj) -> torch.Tensor:
+        """Live [E, ng] device table (a view: same pointer as device_table_ext)."""
+        return self.live_dev[PROJ_ORDER.index(proj), : self.num_experts]
+
+    def device_table_ext(self, proj: Proj) -> torch.Tensor:
+        """Live [E + 1, ng] device table: row E serves the re-planner's dummy expert id."""
         return self.live_dev[PROJ_ORDER.index(proj)]
 
     def gpu_counter(self, proj: Proj) -> torch.Tensor:
         return self.gpu_ctr[PROJ_ORDER.index(proj)]
+
+    def delta_counter(self, proj: Proj) -> torch.Tensor:
+        return self.delta_ctr[PROJ_ORDER.index(proj)]
+
+    def attach_replan(self, host_floor: float) -> torch.Tensor:
+        """The turn re-plan serves this layer: every host-table rewrite keeps kt's thresholds
+        >= host_floor (also applied now), and the returned skip_units [3, E] (zeros; the
+        re-planner writes it, stream-ordered with its expert skip masks) is added per step."""
+        if host_floor < 0:
+            raise ValueError(f"thr_ctrl: host_floor must be >= 0, got {host_floor}")
+        self.host_floor = float(host_floor)
+        if host_floor > 0:
+            self.live_host.clamp_(min=float(host_floor))
+        if self.skip_units is None:
+            self.skip_units = torch.zeros(3, self.num_experts, dtype=torch.int64,
+                                          device=self.gpu_ctr.device)
+        return self.skip_units
 
 
 class ThresholdController:
@@ -98,18 +152,27 @@ class ThresholdController:
     def layer(self, layer_idx: int) -> Optional[LayerThresholdState]:
         return self._layers.get(layer_idx)
 
-    def step(self, layer_idx: int) -> None:
-        """One masked decode step of this layer; call it on the stream after the layer's rejoin."""
+    def step(self, layer_idx: int, topk_ids: Optional[torch.Tensor] = None) -> None:
+        """One masked decode step of this layer; call it on the stream after the layer's rejoin.
+        topk_ids (this step's routed experts) is required once the re-plan attached skip units."""
         from sglang.kernels.ops.moe.prism.thr_ctrl import thr_ctrl_step
 
         s = self._layers[layer_idx]
+        if s.skip_units is not None:
+            if topk_ids is None:
+                raise ValueError(f"thr_ctrl layer {layer_idx}: re-plan skip units need topk_ids")
+            skip, ids = s.skip_units, topk_ids.reshape(-1)
+        else:
+            skip, ids = s._none_i64, s._none_i64
         thr_ctrl_step(
             live_dev=s.live_dev, calib_dev=s.calib_dev, live_host=s.live_host,
-            gpu_ctr=s.gpu_ctr, cpu_ctr=s.cpu_ctr, snap=s.snap, tokens=s.tokens,
+            gpu_ctr=s.gpu_ctr, cpu_ctr=s.cpu_ctr, delta_ctr=s.delta_ctr, skip_ctr=s.skip_ctr,
+            skip_units=skip, ids=ids, snap=s.snap, tokens=s.tokens,
             alpha=s.alpha, log=s.log, windows_host=s.windows_host,
             window=self._ctrl.window, mu=self._ctrl.mu,
             alpha_min=self._ctrl.alpha_min, alpha_max=self._ctrl.alpha_max,
             targets=self._targets(layer_idx), units_per_token=self._units_per_token,
+            host_floor=s.host_floor,
         )
 
     def report(self) -> dict:

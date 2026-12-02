@@ -296,6 +296,18 @@ class KtColdBackend:
             return None, None
         return tbls[f"{proj.value}_wn_sq"], idx
 
+    def replan_pair_dot(self, layer_idx: int, proj):
+        """turn_replan with the threshold controller: the pair_dot table kt reads (never written), or None."""
+        w = self._wrappers.get(layer_idx)
+        tbls = getattr(w, "_sparsity_tables", None) if w is not None else None
+        return (tbls or {}).get(f"{proj.value}_pair_dot")
+
+    def live_thr_tables(self, layer_idx: int) -> dict:
+        """{"gate"|"up"|"down": the threshold table kt reads every step} (empty without sparsity)."""
+        w = self._wrappers.get(layer_idx)
+        tbls = getattr(w, "_sparsity_tables", None) if w is not None else None
+        return {p: (tbls or {}).get(f"thr_{p}") for p in ("gate", "up", "down")}
+
     def replan_thr_floor(self, layer_idx: int, eps: float) -> int:
         """turn_replan: raise zero thresholds of this layer's live kt curves to eps (in place).
         kt clamps a pair's energy at 0 (NaN -> 0) before `e >= thr^2`, so at thr == 0 nothing in

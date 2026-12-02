@@ -411,7 +411,10 @@ class PrismExecutor:
         if self._route_stats is not None:
             self._route_stats.register_layer(layer_idx)
         if self._replan is not None:
-            self._replan.register_layer(layer_idx, self._tiers[layer_idx], self._cold if has_cold else None)
+            self._replan.register_layer(
+                layer_idx, self._tiers[layer_idx], self._cold if has_cold else None,
+                thr_state=None if self._thr_ctrl is None else self._thr_ctrl.layer(layer_idx),
+                plan=self._plan)
         self._layer_cold_gpu[layer_idx] = cold_gpu is not None
         self._layer_warm_kt[layer_idx] = warm_kt is not None
 
@@ -686,8 +689,9 @@ class PrismExecutor:
         with _nvtx("rejoin2.acc+wsum"):
             out = rejoin_down(down_parts + [cold_dn, warm_dn], flow.topk_w32)
         if flow.masking and self._thr_ctrl is not None:
-            # After the rejoin both the GPU tiers and the kt job of this step have counted.
-            self._thr_ctrl.step(layer_idx)
+            # After the rejoin both the GPU tiers and the kt job of this step have counted. topk_ids: the
+            # turn re-plan's per-expert skip units (thr_ctrl.py, "With the turn re-plan").
+            self._thr_ctrl.step(layer_idx, topk_ids)
         if (self._replan is not None and not flow.graph_flow and flow.m > 1
                 and layer_idx == max(self._tiers)):
             self._replan.on_prefill_end()        # the turn's prefill forward just finished

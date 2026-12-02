@@ -29,6 +29,39 @@ it (thresholds 0 / mid / inf, prefill, graph replay, and a no-poison negative co
 no kt code change, no extra kernel argument.  Masks exist only at M == 1, which is also the only time
 the delta tier runs; prefill (M > 1, dense masks off) computes promoted rows in their static tier.
 
+Without the threshold controller the delta tier is dense, like the hot tier: a promoted row is computed
+at every decode step, also when its static tier's sparsity mask would have dropped it.  So promotion
+changes the computed set (more rows kept than the plan's mask), and the reference of the GPU tests is the
+static plan with those rows hot.
+
+Threshold controller (plan ``sparsity.controller``, thr_ctrl.py "With the turn re-plan")
+---------------------------------------------------------------------------------------
+The controller holds the full-K sparsity of the mask decision at the budget, so moving a row between
+tiers must not change the decisions it sees.  With it on (register_layer gets the layer's
+LayerThresholdState):
+* The delta tier is masked: SparseResidentGateUp / SparseResidentTier with the controller's live device
+  table (so its thresholds follow alpha), the layer budget, and score tables (a, c) [cap*32] / [cap*16]
+  that every apply rewrites in arena order from the promoted blocks' original scores (warm: host
+  snapshot taken at registration; kt: pair_dot, never written, and a from the poison record).  A
+  promoted row is kept exactly when its static tier would keep it; it counts its kept units into the
+  controller's delta counter.  Decode output equals the controller-on, re-plan-off output up to the
+  bf16 partial split (the same tolerance as the static-plan reference above).
+* Counting: the static tiers still scan (and count in total, never as kept) their poisoned rows; for an
+  expert a static tier skips entirely (warm dummy id, kt expert mask) the re-planner writes the skipped
+  rows' units into the controller's skip table at the same consistency point as the skip masks.  The kt
+  part assumes that kt builds no mask (and counts nothing) for a masked expert on the decode path, as the
+  kt build this stack pins does (test_turn_replan_thr_ctrl_skip_gpu.py fails otherwise).
+* kt threshold floor: kt reads the controller's host tables, which the controller rewrites every window.
+  attach_replan makes every rewrite max(calib * alpha, THR_FLOOR), so the floor survives any alpha
+  (calib * alpha alone would put the zero slots back at 0, where kt keeps a poisoned pair: computed twice).
+  It is applied after the alpha scaling and to the host table only, because folding it into the
+  calibrated copy would also move the device table (GPU masks need no floor) and alpha < 1 would scale
+  the floor down to a subnormal square.  The device table stays calib * alpha, so for cold-origin rows
+  the delta tier (no floor) and kt (floor) disagree only on pairs with energy below THR_FLOOR^2 = 1e-36
+  at a zero threshold: exact-zero activations, which contribute nothing either way.
+* Warm decode tiers keep reading the live device table: the dummy expert id E uses the table's extra row
+  E (thr_ctrl.LayerThresholdState), not a private copy.
+
 Migration
 ---------
 The job (solve + diff + read of the added blocks from the checkpoint into pinned staging) runs on a CPU
@@ -110,8 +143,9 @@ PROJS = ("gate", "up", "down")
 BLK = 32
 CODE_ROWS = BLK // 2      # mxfp4 codes rows per block (two k per byte row)
 # kt threshold floor.  kt keeps a pair when max(e, 0) >= thr^2, so a NaN-poisoned pair (energy -> 0) is
-# skipped only if thr > 0; zero thresholds are raised to this at registration.  Its square, 1e-36, is still a
-# normal fp32, so only exact-zero energies are affected (see register_layer).
+# skipped only if thr > 0; zero thresholds are raised to this at registration (and, with the threshold
+# controller, at every rewrite of the tables).  Its square, 1e-36, is still a normal fp32, so only
+# exact-zero energies are affected (see register_layer).
 THR_FLOOR = 1e-18
 # Routing-frequency floor of the re-solve (about 1/32768, the same in scale() and solve()): an expert the
 # session has not routed keeps a small positive weight, so its regions' objective is scaled down, not to
@@ -380,6 +414,10 @@ class _LayerHandles:
     warm_index: dict               # proj -> (row_off np [E+1], k_index np) or None
     cold_table: dict               # proj -> host fp32 wn_sq table (kt padded store order) or None
     cold_index: dict               # proj -> (row_off np [E+1], k_index np) or None
+    # pair_dot (c) tables, never written: the masked delta tier (threshold controller) copies the
+    # promoted rows' original scores from them.  None = not needed / not available.
+    warm_spec_c: Optional[dict] = None   # proj -> device fp32 c table (warm store order) or None
+    cold_pair_dot: Optional[dict] = None  # proj -> host fp32 pair_dot table (kt store order) or None
 
 
 @dataclass
@@ -536,6 +574,12 @@ class TurnReplanner:
         self._landing = None
         self._last_flip_ev = None
         self._warm_orig: dict = {}
+        # threshold controller (thr_ctrl.py, "With the turn re-plan"): per layer its LayerThresholdState,
+        # the delta tier's score tables {p: (a, c)} (device), the skip-units table, warm c snapshots
+        self._thr: dict = {}
+        self._dscore: dict = {}
+        self._skip_dev: dict = {}
+        self._warm_c_orig: dict = {}
         if self.opts.async_apply:
             try:
                 if not cuda:
@@ -561,9 +605,16 @@ class TurnReplanner:
                     budget_bytes / 1e9, self.cap["gate"], self.cap["up"], self.cap["down"], self.n0)
 
     # ── registration (load time) ──────────────────────────────────────────────
-    def register_layer(self, layer: int, tiers, cold_backend) -> None:
+    def register_layer(self, layer: int, tiers, cold_backend, thr_state=None, plan=None) -> None:
+        """thr_state: the layer's thr_ctrl.LayerThresholdState when the threshold controller is on (plan:
+        the static plan, for the delta tier's sparsity budget); see "Threshold controller" above."""
         from sglang.srt.layers.moe.prism.plan import Proj, Tier
-        from sglang.srt.layers.moe.prism.tiers import ResidentGateUp, ResidentTier
+        from sglang.srt.layers.moe.prism.tiers import (
+            ResidentGateUp,
+            ResidentTier,
+            SparseResidentGateUp,
+            SparseResidentTier,
+        )
         from sglang.srt.layers.moe.prism.weights import TierShard
 
         dev = self.device
@@ -581,11 +632,19 @@ class TurnReplanner:
             a = ar[p]
             return TierShard(w_flat=a.codes, row_off=a.row_off, k_index=a.k_index, contiguous=False,
                              fmt=self.fmt, s_flat=a.scales, k_max=self.K[p])
-        self.tiers[layer] = {"gateup": ResidentGateUp(shard("gate"), shard("up")),
-                             "down": ResidentTier(shard("down"))}
-        # static-tier handles
         pj = {"gate": Proj.GATE, "up": Proj.UP, "down": Proj.DOWN}
-        wa, wi, ct, ci = {}, {}, {}, {}
+        if thr_state is None:
+            self.tiers[layer] = {"gateup": ResidentGateUp(shard("gate"), shard("up")),
+                                 "down": ResidentTier(shard("down"))}
+        else:
+            # Threshold controller: the delta tier masks its rows like their static tier would (same live
+            # device table, budget and original scores) and counts its kept units for the controller.
+            specs = self._delta_specs(layer, thr_state, plan, pj)
+            self.tiers[layer] = {"gateup": SparseResidentGateUp(shard("gate"), shard("up"), specs["gate"], specs["up"]),
+                                 "down": SparseResidentTier(shard("down"), specs["down"])}
+            self._thr[layer] = thr_state
+        # static-tier handles
+        wa, wi, ct, ci, wc, cpd = {}, {}, {}, {}, {}, {}
         gu_w = tiers.gateup.get(Tier.WARM)
         dn_w = tiers.down.get(Tier.WARM)
         for p in PROJS:
@@ -598,17 +657,34 @@ class TurnReplanner:
                     spec = getattr(run, "gate_spec" if p == "gate" else "up_spec", None)
                     shard_ = run.gate if p == "gate" else run.up
             wa[p] = None if spec is None else spec.a
+            wc[p] = None if spec is None else spec.c
             wi[p] = None if shard_ is None else (shard_.row_off.cpu().numpy().astype(np.int64),
                                                  shard_.k_index.cpu().to(torch.int32).numpy().astype(np.int64))
-            ct[p], ci[p] = (None, None)
+            ct[p], ci[p], cpd[p] = (None, None, None)
             if cold_backend is not None:
                 tbl, idx = cold_backend.replan_handles(layer, pj[p])
                 ct[p], ci[p] = tbl, idx
-        self.handles[layer] = _LayerHandles(wa, wi, ct, ci)
+                if thr_state is not None:
+                    cpd[p] = cold_backend.replan_pair_dot(layer, pj[p])
+        self.handles[layer] = _LayerHandles(wa, wi, ct, ci, warm_spec_c=wc, cold_pair_dot=cpd)
         # whole-expert skip (decode): warm runners that accept a dummy expert id E with no rows,
         # per-phase skip vectors, and a kt expert mask (pinned u8 [E]; set = kt skips that expert)
         import dataclasses
         from sglang.srt.layers.moe.prism.tiers import LayerTiers
+
+        spec_proj = {"gate_spec": Proj.GATE, "up_spec": Proj.UP, "spec": Proj.DOWN}
+
+        def ext_thr(name, v):
+            # The dummy id E reads threshold row E.  Without a controller a private copy with that row is
+            # fine (the table never changes); with one it must be the controller's live table, which has
+            # row E (thr_ctrl.LayerThresholdState) -- a copy would freeze the warm masks at calib * 1.
+            if thr_state is None:
+                return torch.cat([v.thr, v.thr[-1:]], 0)
+            live = thr_state.device_table(spec_proj[name])
+            if v.thr.data_ptr() != live.data_ptr():
+                raise RuntimeError(f"turn re-plan L{layer}: warm {spec_proj[name].value} masks do not read the "
+                                   f"threshold controller's live table")
+            return thr_state.device_table_ext(spec_proj[name])
 
         def ext(obj):
             kw = {}
@@ -617,7 +693,7 @@ class TurnReplanner:
                 if f_.name in ("gate", "up", "shard"):
                     kw[f_.name] = dataclasses.replace(v, row_off=torch.cat([v.row_off, v.row_off[-1:]]))
                 elif f_.name in ("gate_spec", "up_spec", "spec") and v is not None:
-                    kw[f_.name] = dataclasses.replace(v, thr=torch.cat([v.thr, v.thr[-1:]], 0))
+                    kw[f_.name] = dataclasses.replace(v, thr=ext_thr(f_.name, v))
             return dataclasses.replace(obj, **kw)
         gu = dict(tiers.gateup); dn = dict(tiers.down)
         if Tier.WARM in gu:
@@ -672,15 +748,113 @@ class TurnReplanner:
             n = cold_backend.replan_thr_floor(layer, THR_FLOOR)
             if n:
                 logger.info("[prism] turn re-plan: L%d kt threshold floor applied to %d entries", layer, n)
-        if self.opts.async_apply:
-            # original warm score weights on the host: the async flip restores them without a D2H read
+        if thr_state is not None:
+            if cold_backend is not None:
+                # kt must read the controller's host tables, and every controller rewrite of them must keep
+                # the floor: the step kernel writes max(calib * alpha, THR_FLOOR) (thr_ctrl.attach_replan).
+                kt_thr = cold_backend.live_thr_tables(layer)
+                host = thr_state.host_tables()
+                for p in PROJS:
+                    if kt_thr.get(p) is None or kt_thr[p].data_ptr() != host[pj[p]].data_ptr():
+                        raise RuntimeError(f"turn re-plan L{layer}: kt's {p} thresholds are not the threshold "
+                                           f"controller's live host table")
+            self._skip_dev[layer] = thr_state.attach_replan(THR_FLOOR if cold_backend is not None else 0.0)
+        if self.opts.async_apply or thr_state is not None:
+            # original warm score weights on the host: the async flip restores them without a D2H read, and
+            # the masked delta tier (controller) copies a promoted block's original scores from them
             for p in PROJS:
                 if wa[p] is not None:
                     self._warm_orig[(layer, p)] = wa[p].detach().cpu().numpy().copy()
+                if thr_state is not None and wc[p] is not None:
+                    self._warm_c_orig[(layer, p)] = wc[p].detach().cpu().numpy().copy()
         if self.opts.fill_at_load and self.enabled and not self._initialized and len(self.arenas) >= self.L:
             # every layer is registered: do the prior-only fill now (load time) instead of on the first request
             logger.info("[prism] turn re-plan: load-time fill at registration of the last layer")
             self._initial_fill()
+
+    # ── threshold controller (masked delta tier) ──────────────────────────────
+    def _delta_specs(self, layer, thr_state, plan, pj) -> dict:
+        """{p: SparseSpec} of the delta tier: score tables (a = wn^2 [cap*32], c = pair_dot [cap*16], device,
+        written at every apply in arena order), the controller's live device table and delta counter, the
+        layer's (p, lambda) budget read from expert 0 like every other consumer (tiers._sparse_spec)."""
+        from sglang.srt.layers.moe.prism.tiers import SparseSpec
+
+        sp = None if plan is None else plan.sparsity
+        if sp is None or sp.score != "k2wl2":
+            raise ValueError("turn re-plan with the threshold controller needs a k2wl2 sparsity plan (the delta "
+                             "tier masks pairs like the static tiers)")
+        dev = self.device
+        specs, tables = {}, {}
+        for p in PROJS:
+            cap = self.cap[p]
+            a = torch.zeros(cap * BLK, dtype=torch.float32, device=dev)
+            c = torch.zeros(cap * BLK // 2, dtype=torch.float32, device=dev)
+            ep = plan.expert(layer, 0).proj(pj[p])
+            specs[p] = SparseSpec(a=a, c=c, thr=thr_state.device_table(pj[p]), p=float(ep.sparsity_p),
+                                  lam=float(ep.sparsity_lambda), pmax=sp.pmax, grid=sp.grid, ng=sp.ng,
+                                  renorm_it=sp.renorm_it, ctr=thr_state.delta_counter(pj[p]))
+            tables[p] = (a, c)
+        self._dscore[layer] = tables
+        return specs
+
+    def _orig_scores(self, l, p, blocks):
+        """Original (unpoisoned) a [n, 32] and c [n, 16] of these promoted blocks, from the warm host snapshot,
+        the kt tables (c is never written) and the poison record (a of a poisoned kt block)."""
+        n = len(blocks)
+        a = np.zeros((n, BLK), np.float32)
+        c = np.zeros((n, BLK // 2), np.float32)
+        if not n:
+            return a, c
+        eb = np.array(blocks, np.int64)
+        tiers = self.base_tier[p][l, eb[:, 0], eb[:, 1]]
+        h = self.handles[l]
+        for tier in (1, 2):
+            idx = np.nonzero(tiers == tier)[0]
+            if not idx.size:
+                continue
+            starts = self._block_rows(l, p, tier)[eb[idx, 0], eb[idx, 1]]
+            if (starts < 0).any() or (starts % 2).any():
+                bad = eb[idx][(starts < 0) | (starts % 2 == 1)][0]
+                raise RuntimeError(f"L{l} {p} e{bad[0]} block {bad[1]}: not a pair-aligned 32-row block in tier {tier}")
+            rows = starts[:, None] + np.arange(BLK)[None]
+            crows = starts[:, None] // 2 + np.arange(BLK // 2)[None]
+            if tier == 1:
+                wa, wc = self._warm_orig.get((l, p)), self._warm_c_orig.get((l, p))
+                if wa is None or wc is None:
+                    raise RuntimeError(f"L{l} {p}: no warm score snapshot for the masked delta tier")
+                a[idx], c[idx] = wa[rows], wc[crows]
+            else:
+                t, pd = h.cold_table[p], (h.cold_pair_dot or {}).get(p)
+                if t is None or pd is None:
+                    raise RuntimeError(f"L{l} {p}: no kt score tables for the masked delta tier")
+                c[idx] = pd.numpy()[crows]
+                tn = t.numpy()
+                for j, (i, (e, b)) in enumerate(zip(idx.tolist(), eb[idx].tolist())):
+                    ent = self._poisoned.get((l, p, e, b))
+                    a[i] = ent[1] if ent is not None else tn[rows[j]]     # no record: not poisoned (debug)
+        return a, c
+
+    def _write_delta_scores(self, l, p, stream_ordered: bool) -> list:
+        """After (l, p) switched (arena content, then the poison of its adds): the delta tier's score tables in
+        the new arena order.  stream_ordered (async flip): enqueued on the current stream from pinned sources
+        (returned, to keep alive until the job ends); otherwise written now (the device is idle)."""
+        tables = self._dscore.get(l)
+        if tables is None:
+            return []
+        content = self.arenas[l][p].content
+        n = len(content)
+        if not n:
+            return []
+        a, c = self._orig_scores(l, p, content)
+        a_t, c_t = tables[p]
+        if stream_ordered and a_t.is_cuda:
+            sa, sc = self._pinned(a.reshape(-1)), self._pinned(c.reshape(-1))
+            a_t[: n * BLK].copy_(sa, non_blocking=True)
+            c_t[: n * BLK // 2].copy_(sc, non_blocking=True)
+            return [sa, sc]
+        a_t[: n * BLK].copy_(torch.from_numpy(a.reshape(-1)))
+        c_t[: n * BLK // 2].copy_(torch.from_numpy(c.reshape(-1)))
+        return []
 
     # ── step path ─────────────────────────────────────────────────────────────
     def decode_tiers(self, layer, tiers, ids):
@@ -695,13 +869,15 @@ class TurnReplanner:
         return dt, torch.where(sgu[idl], dummy, idl), torch.where(sdn[idl], dummy, idl)
 
     def run_gateup(self, layer, hidden, topk_ids, topk_w32, m, k, inter):
+        """Decode (M == 1) delta tier: dense, or masked like the static tiers with the controller on."""
         buf = torch.empty(m, k, 2 * inter, dtype=torch.bfloat16, device=hidden.device)
-        self.tiers[layer]["gateup"].run(hidden, topk_ids, topk_w32, buf, inter, masking=False)
+        self.tiers[layer]["gateup"].run(hidden, topk_ids, topk_w32, buf, inter, masking=layer in self._thr)
         return buf
 
     def run_down(self, layer, act2d, topk_ids, topk_w32, m, k, h):
         buf = torch.empty(m, k, h, dtype=torch.bfloat16, device=act2d.device)
-        self.tiers[layer]["down"].run(act2d, topk_ids, topk_w32, buf, 0, x_row_is_pair=True, masking=False)
+        self.tiers[layer]["down"].run(act2d, topk_ids, topk_w32, buf, 0, x_row_is_pair=True,
+                                      masking=layer in self._thr)
         return buf
 
     # ── re-plan ───────────────────────────────────────────────────────────────
@@ -1179,6 +1355,7 @@ class TurnReplanner:
             a.k_index[: n * BLK].copy_(torch.as_tensor(pl["ki"]).to(torch.uint16))
         self._poison_batch(l, p, pl["adds"])
         a.content = list(pl["tgt"])
+        self._write_delta_scores(l, p, stream_ordered=False)
         return len(pl["adds"]), len(pl["rems"])
 
     # ── async apply (SGLANG_PRISM_REPLAN_ASYNC_APPLY) ──────────────────────────
@@ -1328,6 +1505,7 @@ class TurnReplanner:
             a.row_off.copy_(pl["ro_t"], non_blocking=True)
             keep += self._table_write_async(l, p, pl["adds"], poison=True)
             a.content = list(pl["tgt"])
+            keep += self._write_delta_scores(l, p, stream_ordered=True)
             na += len(pl["adds"]); nr += len(pl["rems"])
         self._update_skips(l)
         self._update_prefill_set(l)
@@ -1428,6 +1606,20 @@ class TurnReplanner:
             else:
                 self._ktmask[l].copy_(torch.as_tensor(fc.astype(np.uint8)))
         kt_on = self._ktmask.get(l) is not None and self._kt_decode_skip
+        su = self._skip_dev.get(l)
+        if su is not None:
+            # Threshold controller: mask units (pairs, 16 per block) a skipped static tier no longer counts in its
+            # total; the step kernel adds them per routed expert.  Same consistency point as the skip masks.
+            units = np.zeros((3, self.E), np.int64)
+            for pi, p in enumerate(PROJS):
+                fw = fgu if p != "down" else fdn
+                units[pi] += (self.base_tier[p][l] == 1).sum(-1) * (BLK // 2) * fw
+                if kt_on:
+                    units[pi] += (self.base_tier[p][l] == 2).sum(-1) * (BLK // 2) * fc
+            if self.opts.async_apply and su.is_cuda:
+                su.copy_(torch.as_tensor(units).pin_memory(), non_blocking=True)
+            else:
+                su.copy_(torch.as_tensor(units))
         out = int(fgu.sum()), int(fdn.sum()), int(fc.sum()) if kt_on else 0    # host counts: no device read
         self.__dict__.setdefault("_skip_host", {})[l] = out
         return out
