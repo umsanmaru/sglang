@@ -76,6 +76,8 @@ applied / gated out / deferred / failed and the last error; ``PrismRuntime.repla
   stops the server on any of these too (and on a fallback from the async to the default apply).
 * The decode hook is registered through DecodeCudaGraphRunner's pre-replay callback list; if that is not
   possible start-up fails (install_decode_hook).
+* With decode CUDA graphs disabled (eager decode) that hook never fires, so start-up turns re-plan off with
+  one WARNING and the reason in status() (disable_at_startup); SGLANG_PRISM_REPLAN_STRICT=1 stops the server.
 """
 
 from __future__ import annotations
@@ -1693,6 +1695,16 @@ class TurnReplanner:
         logger.warning("[prism] turn re-plan %s failed (%s); dropped, placement unchanged", what, job.error)
         if self.strict:
             self._stop(f"turn re-plan failure in strict mode: {self.last_error}")
+
+    def disable_at_startup(self, reason: str) -> None:
+        """Re-plan cannot run in this server configuration: off before any fill, one WARNING, `reason` in
+        status()["disabled_reason"].  Strict mode: fail-stop."""
+        self.enabled = False
+        self.disabled_reason = reason
+        if self.strict:
+            self._stop(f"turn re-plan cannot run (strict mode): {reason}")
+            return
+        logger.warning("[prism] turn re-plan disabled: %s", reason)
 
     def status(self) -> dict:
         """Observable state for the runtime / benchmarks (PrismRuntime.replan_status())."""

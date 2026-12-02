@@ -95,10 +95,10 @@ _ENV_REPLAN_MAX_JOBS = "SGLANG_PRISM_REPLAN_MAX_JOBS"
 _ENV_REPLAN_DUMP = "SGLANG_PRISM_REPLAN_DUMP"
 # Every other turn re-plan setting below is read once, by PrismEnvConfig.replan_settings(), when the
 # re-planner is built; turn_replan.py itself reads no environment.
-# 1 = any re-plan failure (failed job, hook exception, failed load-time fill, async-apply fallback) stops the
-# server through runtime/flag_monitor.terminate_server. Default 0: log one WARNING, keep serving (re-plan off
-# after a hook failure; a failed job only drops that job). Benchmarks set 1. A failure inside an apply is
-# fatal in both modes (the placement would be inconsistent).
+# 1 = any re-plan failure (failed job, hook exception, failed load-time fill, async-apply fallback, decode CUDA
+# graphs disabled at start-up) stops the server through runtime/flag_monitor.terminate_server. Default 0: log
+# one WARNING, keep serving (re-plan off after a hook failure or with eager decode; a failed job only drops that
+# job). Benchmarks set 1. A failure inside an apply is fatal in both modes (the placement would be inconsistent).
 _ENV_REPLAN_STRICT = "SGLANG_PRISM_REPLAN_STRICT"
 # MB of host-to-device copy one per-turn job may move (default 1024); the load-time fill is unbounded.
 _ENV_REPLAN_MAX_JOB_MB = "SGLANG_PRISM_REPLAN_MAX_JOB_MB"

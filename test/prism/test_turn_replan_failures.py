@@ -5,6 +5,7 @@
   (terminate function injected so pytest survives).
 * A failure inside an apply is fatal in every mode.
 * The decode hook goes through the graph runner's pre-replay callback list; failing to install it raises.
+* Eager decode (decode CUDA graphs disabled): re-plan is turned off at start-up with a reason; strict stops.
 """
 from __future__ import annotations
 
@@ -59,6 +60,37 @@ def test_load_fill_failure_is_reported(tmp_path, monkeypatch, caplog):
     assert st["load_fill"] == "failed" and st["jobs_failed"] == 1 and "bad asset" in st["last_error"]
     assert st["enabled"] and not fatal.calls                 # non-strict: the delta tier stays empty, re-plan on
     assert any("load-time fill failed" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+
+def test_load_fill_failure_keeps_replan_on_until_next_turn(tmp_path, monkeypatch):
+    """Non-strict failed load-time fill: re-plan stays enabled and the next turn's job runs normally."""
+    fatal = Fatal()
+    rp, _, _ = base._replanner(tmp_path, on_fatal=fatal)
+    orig = rp.plan_target
+    monkeypatch.setattr(rp, "plan_target", lambda f: (_ for _ in ()).throw(ValueError("bad asset")))
+    rp._initial_fill()
+    assert rp.status()["load_fill"] == "failed" and rp.enabled and rp._initialized
+    monkeypatch.setattr(rp, "plan_target", orig)
+    rp.recorder = SimpleNamespace(route=base.torch.zeros(base.L, base.E, dtype=base.torch.int64),
+                                  route_prefill=base.torch.zeros(base.L, base.E, dtype=base.torch.int64))
+    rp.recorder.route[:, 5] = 4000
+    job = rp.start_job(sync=True)
+    assert job.error is None
+    rp._job = job
+    rp.on_decode_step()
+    st = rp.status()
+    assert st["enabled"] and st["jobs_failed"] == 1 and st["jobs_applied"] >= 1 and not fatal.calls
+
+
+def test_strict_load_fill_failure_stops(tmp_path, monkeypatch):
+    fatal = Fatal()
+    rp, _, _ = base._replanner(tmp_path, settings=S(STRICT=1), on_fatal=fatal)
+    monkeypatch.setattr(rp, "plan_target", lambda f: (_ for _ in ()).throw(ValueError("bad asset")))
+    rp._initial_fill()
+    st = rp.status()
+    assert st["load_fill"] == "failed" and st["jobs_failed"] == 1
+    assert len(fatal.calls) == 1 and "strict" in fatal.calls[0] and "load-time fill" in fatal.calls[0]
+    assert not st["enabled"]
 
 
 def test_failed_job_counted_not_silent(tmp_path, caplog):
@@ -233,3 +265,66 @@ def test_runtime_replan_status():
     assert PrismRuntime.replan_status(SimpleNamespace(_replan=None)) is None
     fake = SimpleNamespace(status=lambda: {"enabled": True})
     assert PrismRuntime.replan_status(SimpleNamespace(_replan=fake)) == {"enabled": True}
+
+
+# ── eager decode: the pre-replay hook never fires ──────────────────────────
+_EAGER = "decode CUDA graphs are disabled"
+
+
+def _runtime_stub(disabled):
+    return SimpleNamespace(_bindings=SimpleNamespace(decode_graphs_disabled=lambda: disabled))
+
+
+def test_eager_decode_disables_replan_with_reason(tmp_path, caplog):
+    from sglang.srt.layers.moe.prism.runtime.context import PrismRuntime
+
+    fatal = Fatal()
+    rp, _, _ = base._replanner(tmp_path, on_fatal=fatal)
+    with caplog.at_level(logging.WARNING, logger=tr.logger.name):
+        out = PrismRuntime._replan_for_decode(_runtime_stub(True), rp)
+    assert out is None and not fatal.calls                    # the executor runs without re-plan
+    st = rp.status()
+    assert not st["enabled"] and _EAGER in st["disabled_reason"] and st["load_fill"] == "pending"
+    warns = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) == 1 and _EAGER in warns[0].getMessage()
+    rp.on_prefill_end(); rp.on_decode_step()                  # disabled: no load-time fill, no job
+    assert rp.status()["load_fill"] == "pending" and rp._job is None
+
+
+def test_eager_decode_strict_stops(tmp_path):
+    from sglang.srt.layers.moe.prism.runtime.context import PrismRuntime
+
+    fatal = Fatal()
+    rp, _, _ = base._replanner(tmp_path, settings=S(STRICT=1), on_fatal=fatal)
+    assert PrismRuntime._replan_for_decode(_runtime_stub(True), rp) is None
+    assert len(fatal.calls) == 1 and "strict" in fatal.calls[0] and _EAGER in fatal.calls[0]
+    assert not rp.enabled and _EAGER in rp.status()["disabled_reason"]
+
+
+def test_graph_decode_keeps_replan(tmp_path):
+    from sglang.srt.layers.moe.prism.runtime.context import PrismRuntime
+
+    rp, _, _ = base._replanner(tmp_path)
+    assert PrismRuntime._replan_for_decode(_runtime_stub(False), rp) is rp and rp.enabled
+    assert PrismRuntime._replan_for_decode(_runtime_stub(True), None) is None
+
+
+def test_decode_graphs_disabled_binding(monkeypatch):
+    from sglang.srt.layers.moe.prism import method as M
+    from sglang.srt.layers.moe.prism.runtime.context import RuntimeBindings
+
+    try:
+        from sglang.srt.model_executor import cuda_graph_config as cg
+    except Exception as err:
+        pytest.skip(f"cuda_graph_config not importable on this host: {err!r}")
+    assert M._decode_graphs_disabled() is False               # config not published (unit test)
+    seen = []
+
+    def fake(phase, backend):
+        seen.append((phase, backend))
+        return True
+    monkeypatch.setattr(cg, "check_cuda_graph_backend", fake)
+    assert M._decode_graphs_disabled() is True and seen == [(cg.Phase.DECODE, cg.Backend.DISABLED)]
+    b = RuntimeBindings(config=None, cold_gpu_min_m=None, warm_kt_enabled=None, hybrid_local_node=None,
+                        capture_mode_fn=None)
+    assert b.decode_graphs_disabled() is False                # default: graphs assumed on

@@ -29,6 +29,8 @@ class RuntimeBindings:
     warm_kt_enabled: Callable
     hybrid_local_node: Callable
     capture_mode_fn: Callable[[], Callable[[], bool]]
+    # True when decode CUDA graphs are disabled (eager decode); False when unknown (config not published).
+    decode_graphs_disabled: Callable[[], bool] = lambda: False
 
 
 class PrismRuntime:
@@ -147,7 +149,7 @@ class PrismRuntime:
                                        nan_probe=self._bindings.config().mask_stats_nan_probe,
                                        thr_ctrl=self.thr_ctrl,
                                        surv_path=self._bindings.config().mask_stats_surv_path)
-            replan = self.turn_replan(device)
+            replan = self._replan_for_decode(self.turn_replan(device))
             route_stats = None
             if self._bindings.config().route_stats_path or replan is not None:
                 from sglang.srt.layers.moe.prism.route_stats import RouteRecorder
@@ -230,6 +232,17 @@ class PrismRuntime:
             if self.has_cold:
                 self.cold().keep_replan_index = True
         return self._replan
+
+    def _replan_for_decode(self, replan):
+        """`replan`, or None (re-plan disabled with a reason, the executor runs without it) when decode CUDA
+        graphs are disabled: the re-plan fills and applies only in the decode graph runner's pre-replay
+        callback, which eager decode never runs."""
+        if replan is not None and self._bindings.decode_graphs_disabled():
+            replan.disable_at_startup(
+                "decode CUDA graphs are disabled (eager decode), so the decode pre-replay hook that fills and "
+                "applies the re-plan never runs")
+            return None
+        return replan
 
     def replan_status(self) -> Optional[dict]:
         """TurnReplanner.status() (enabled / disabled reason, load-time fill, job counts, last error), or None
