@@ -61,6 +61,68 @@ def test_recorder_counts_trace_and_flush(tmp_path):
     assert blob["layers"] == [0, 1, 2]
 
 
+def _armed_recorder(nl, ne, k, **kw):
+    rec = RouteRecorder(nl, ne, k, "cpu", None, **kw)
+    for l in range(nl):
+        rec.register_layer(l)
+    rec.observe(0, torch.zeros(3, k, dtype=torch.int64), graph_flow=False)   # arms, counts nothing
+    rec.route_prefill.zero_()
+    return rec
+
+
+@pytest.mark.parametrize("bs,real", [(1, 1), (2, 1), (2, 2), (4, 1), (4, 2), (4, 3), (4, 4)])
+def test_recorder_counts_only_real_rows_of_a_padded_batch(bs, real):
+    """A batch of `real` requests replays the bs graph; padded rows carry valid-looking ids."""
+    NL, NE, K, T = 2, 16, 4, 5
+    rec = _armed_recorder(NL, NE, K, max_rows=4 * K)
+    bound = torch.zeros(1, dtype=torch.int32)                 # sglang's static non-padded buffer
+    g = torch.Generator().manual_seed(bs * 10 + real)
+    ref = torch.zeros(NL, NE, dtype=torch.int64)
+    for _ in range(T):
+        bound.fill_(real)                                     # rewritten before every replay
+        for l in range(NL):
+            ids = torch.stack([torch.randperm(NE, generator=g)[:K] for _ in range(bs)])
+            rec.observe(l, ids, graph_flow=True, num_real=bound)
+            ref[l].index_add_(0, ids[:real].reshape(-1), torch.ones(real * K, dtype=torch.int64))
+    assert torch.equal(rec.route, ref)
+    assert rec.snapshot()["tokens"] == T * real
+
+
+def test_recorder_bound_is_read_at_call_time():
+    """The same buffer object serves batches of different real size (graph replay behaviour)."""
+    NL, NE, K = 1, 8, 2
+    rec = _armed_recorder(NL, NE, K, max_rows=4 * K)
+    bound = torch.zeros(1, dtype=torch.int32)
+    ids = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7]])
+    for real in (4, 3, 1):
+        bound.fill_(real)
+        rec.observe(0, ids, graph_flow=True, num_real=bound)
+    assert rec.route[0].tolist() == [3, 3, 2, 2, 2, 2, 1, 1]
+    assert rec.snapshot()["tokens"] == 8
+
+
+def test_recorder_skips_rows_masked_to_minus_one():
+    """The router may mark padded rows with -1 instead of leaving ids in them."""
+    NL, NE, K = 1, 8, 2
+    rec = _armed_recorder(NL, NE, K, max_rows=4 * K)
+    ids = torch.tensor([[0, 1], [2, 3], [-1, -1], [-1, -1]])
+    rec.observe(0, ids, graph_flow=True)                      # no bound given
+    rec.observe(0, ids, graph_flow=True, num_real=torch.tensor([2]))
+    assert rec.route[0].tolist() == [2, 2, 2, 2, 0, 0, 0, 0]
+    assert rec.snapshot()["tokens"] == 4
+    # prefill counts follow the same rule
+    rec.observe(0, torch.tensor([[0, 1], [-1, -1], [5, 5]]), graph_flow=False)
+    assert rec.route_prefill[0].tolist() == [1, 1, 0, 0, 0, 2, 0, 0]
+
+
+def test_recorder_grows_row_buffer_outside_capture():
+    NL, NE, K = 1, 8, 2
+    rec = _armed_recorder(NL, NE, K, max_rows=2 * K)          # sized for 2 rows
+    ids = torch.tensor([[0, 1], [2, 3], [4, 5]])
+    rec.observe(0, ids, graph_flow=True, num_real=torch.tensor([3]))
+    assert int(rec.route.sum()) == 6
+
+
 def test_recorder_eager_decode_and_no_trace(tmp_path):
     rec = RouteRecorder(2, 8, 2, "cpu", None, trace_tokens=0)
     rec.register_layer(0)

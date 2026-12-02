@@ -213,6 +213,19 @@ def _build_phase_ports(staging) -> dict:
     }
 
 
+def _moe_num_real_rows() -> Optional[torch.Tensor]:
+    """Device tensor with the number of non-padded rows of the current batch, or None.
+
+    sglang keeps it in a static buffer that a captured CUDA graph reads at replay, so a mask
+    built from it follows the real batch size without any host code in the graph."""
+    from sglang.srt.model_executor.forward_context import get_forward_context, has_forward_context
+
+    if not has_forward_context():
+        return None
+    get_bound = get_forward_context().moe_num_token_non_padded
+    return get_bound() if get_bound is not None else None
+
+
 class PrismExecutor:
     """레이어 상태(티어, cold 여부)와 공유 리소스로 2-phase를 조율."""
 
@@ -576,7 +589,8 @@ class PrismExecutor:
         flow = self._plan_flow(layer_idx, hidden.shape[0], topk_ids.shape[1],
                                topk_ids, topk_weights, hidden.device)
         if self._route_stats is not None:
-            self._route_stats.observe(layer_idx, topk_ids, graph_flow=flow.graph_flow)
+            self._route_stats.observe(layer_idx, topk_ids, graph_flow=flow.graph_flow,
+                                      num_real=_moe_num_real_rows())
 
         # ── Phase 1: gateup ──────────────────────────────────────────────
         self._observe(layer_idx, GATEUP, hidden, topk_ids, flow)

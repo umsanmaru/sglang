@@ -1,7 +1,7 @@
 """Offline analysis of served routing (route_stats.py dumps) against a prism plan. CPU only.
 
-Two jobs, both feeding the decode-speed work (host DRAM bytes per token is what bounds
-prism decode on olive2: warm PCIe reads and cold CPU reads share the same ~72 GB/s):
+Two jobs, both feeding the decode-speed work (host memory bytes per token bound prism
+decode when warm PCIe reads and cold CPU reads share the same memory bandwidth):
 
 ``coverage``  expected rows / host bytes per decode token per tier (hot / warm / cold) for a
               plan under a routing distribution (a route_stats dump, or the planner's
@@ -188,10 +188,12 @@ def main(argv=None) -> None:
     g = c.add_mutually_exclusive_group(required=True)
     g.add_argument("--route", help="route_stats .pt dump")
     g.add_argument("--db", help="planner sparsity DB (routing_freq column)")
-    c.add_argument("--keep", default="0.532,0.532,0.475",
-                   help="masked-tier keep fraction gate,up,down (default: PRI-63 replay)")
-    c.add_argument("--host-gbps", type=float, default=49.0,
-                   help="effective host DRAM GB/s for warm+cold together (PRI-63: ~49)")
+    c.add_argument("--keep", default=None,
+                   help="masked-tier keep fraction gate,up,down, e.g. 0.53,0.53,0.47 "
+                        "(measure it with mask_stats; default: dense, keep = 1)")
+    c.add_argument("--host-gbps", type=float, default=None,
+                   help="effective host memory GB/s for warm and cold together on this "
+                        "machine; adds host_ms_per_token to the report when given")
     c.add_argument("--moe-block", default="ffn")
 
     s = sub.add_parser("to-surv", help="route counts (+ DB keep rates) -> SURV .pt")
@@ -225,7 +227,8 @@ def main(argv=None) -> None:
         freq, src = _freq_from_args(args, plan)
         rep = tier_traffic(tr, freq, keep)
         rep["source"] = src
-        rep["host_ms_per_token"] = rep["host_live_bytes"] / (args.host_gbps * 1e9) * 1e3
+        if args.host_gbps:
+            rep["host_ms_per_token"] = rep["host_live_bytes"] / (args.host_gbps * 1e9) * 1e3
         print(json.dumps(rep, indent=1))
         return
 
