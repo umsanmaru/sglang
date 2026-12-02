@@ -419,6 +419,19 @@ class KtColdBackend:
             torch.cuda.synchronize()
         self.cpuinfer.flag_sync_start(int(coord_cpu), int(spin_us), int(idle_sleep_us), bool(device_flags))
 
+    def flag_sync_probe(self, timeout_ms: int = 3000) -> str:
+        """One real GPU round trip through the running coordinator (kt FlagSync::probe_device), bounded by
+        timeout_ms. "" = flag-sync works on this GPU/driver, else the reason. Never leaves a wait pending."""
+        f = getattr(self.cpuinfer, "flag_probe", None)
+        if f is None:
+            return "this kt_kernel build has no flag-sync start-up probe (needs ktransformers perf/host-sync)"
+        return str(f(int(timeout_ms)))
+
+    def flag_sync_stop(self) -> None:
+        f = getattr(self.cpuinfer, "flag_sync_stop", None)
+        if f is not None:
+            f()
+
     @property
     def flag_sync_on(self) -> bool:
         f = getattr(self.cpuinfer, "flag_sync_running", None)
