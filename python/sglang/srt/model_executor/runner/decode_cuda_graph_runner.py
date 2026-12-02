@@ -154,6 +154,16 @@ def _attention_variant_during_prep(attention_variant):
 # Draft metadata glue: steps between two "draft glue" tally lines per rank
 DRAFT_GLUE_LOG_EVERY = 1000
 
+# Callbacks run at the start of every DecodeCudaGraphRunner.execute, before the batch is staged and the
+# graph replays, for layers that change persistent device state between replays. Empty by default.
+_PRE_REPLAY_CALLBACKS: list[Callable[[], None]] = []
+
+
+def register_pre_replay_callback(fn: Callable[[], None]) -> None:
+    if fn not in _PRE_REPLAY_CALLBACKS:
+        _PRE_REPLAY_CALLBACKS.append(fn)
+
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -2047,6 +2057,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
+        for fn in _PRE_REPLAY_CALLBACKS:
+            fn()
         timer_ctx = device_timer_ctx(
             self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
         )

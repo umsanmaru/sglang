@@ -5,11 +5,12 @@ What it is
 The static plan's tiers stay as loaded (every row of every expert lives in exactly one of hot / warm /
 cold, so prefill is unchanged).  On top of it, a fixed VRAM budget holds a **delta tier**: 32-row blocks
 of any (layer, expert, proj), in the GPU store format, run by the same dense worklist GEMV as the hot
-tier.  At every turn boundary the placement is re-solved with **Jun's v4 objective** on the session's
-routing so far (wiki prior worth ``n0`` tokens + past decode + prefill so far, causal): the per-region
-Pareto sets dumped from the planner are re-weighted by f_new / f_wiki (region cost = per-call cost x
-routing frequency) and the Lagrangian pick is redone (no re-enumeration).  The rows that the new plan
-wants hot but the base plan keeps in warm or cold are the delta tier's content; only the diff moves.
+tier.  At every turn boundary the placement is re-solved with the **planner objective** (the planner's v4
+cost model) on the session's routing so far (calibration prior worth ``n0`` tokens + past decode + prefill
+so far, causal): the per-region Pareto sets dumped from the planner are re-weighted by f_new / f_prior
+(region cost = per-call cost x routing frequency) and the Lagrangian pick is redone (no re-enumeration).
+The rows that the new plan wants hot but the base plan keeps in warm or cold are the delta tier's content;
+only the diff moves.
 
 This is not an expert cache: the unit is a 32-row block of one projection, chosen by the planner's
 cost model (which also decides the GPU-path vs CPU-path balance of every region), and the set is
@@ -36,13 +37,13 @@ decode CUDA-graph replay (never during prefill): stream sync, H2D of the added b
 compaction of the delta arena (device-to-device), row_off / k_index rewrite, table poison / restore.
 All device buffers keep their addresses, so captured graphs stay valid.
 
-Overhead controls (all env-gated, default off = the behaviour above; see ReplanOpts)
------------------------------------------------------------------------------------
+Overhead controls (runtime/config.py, all default off = the behaviour above; see ReplanOpts)
+------------------------------------------------------------------------------------------
 * SGLANG_PRISM_REPLAN_STAGE_LIGHT=1: the staging thread uses no torch CPU kernels (whose OpenMP team
   of up to 4 threads competed with the scheduler, kt's job-distributor thread and the tokenizer on the
-  4 CPUs the server is pinned to: decode ran ~17x slower while job 2 read the cold checkpoint).  It
-  reads each expert tensor with one pread (kernel readahead, POSIX_FADV_WILLNEED for the next ones),
-  gathers the block columns with numpy, and writes into one pinned staging buffer allocated at load.
+  4 CPUs the server was pinned to in that measurement: decode ran ~17x slower while a job read the cold
+  checkpoint).  It reads each expert tensor with one pread (kernel readahead, POSIX_FADV_WILLNEED for the
+  next ones), gathers the block columns with numpy, and writes into one pinned staging buffer allocated at load.
   SGLANG_PRISM_REPLAN_STAGE_CPUS / _STAGE_NICE pin / deprioritize that thread.
 * SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS=N: no job while fewer than N decode tokens arrived since the
   last one (a 3-token warm-up request starts nothing); the routing evidence carries over.
@@ -61,6 +62,22 @@ Overhead controls (all env-gated, default off = the behaviour above; see ReplanO
   instead of warm + cold partials, ~1 ulp of the partial scale); every other pair is.  See prefill_plan().
 * SGLANG_PRISM_REPLAN_GATE=skip|shrink: a job runs (or keeps only the regions) whose predicted gain,
   planner objective delta x expected decode tokens, covers the measured apply cost.
+
+Configuration and failures
+--------------------------
+Every knob is read in runtime/config.py (ReplanSettings) and passed in; this module reads no environment.
+``TurnReplanner.status()`` reports enabled / disabled (with the reason), the load-time fill result, jobs
+applied / gated out / deferred / failed and the last error; ``PrismRuntime.replan_status()`` returns it.
+* A failure inside an apply (restore, copy, row_off / k_index rewrite, poison, skip masks) is fatal in every
+  mode: the layer could be left with data and masks that disagree (rows computed twice or not at all), so
+  the server stops (runtime/flag_monitor.terminate_server, one CRITICAL line).
+* Any other failure (a job's solve / staging, the step hook, the load-time fill) logs one WARNING; a failed
+  job is dropped (nothing was applied), a hook failure turns re-plan off.  SGLANG_PRISM_REPLAN_STRICT=1
+  stops the server on any of these too (and on a fallback from the async to the default apply).
+* The decode hook is registered through DecodeCudaGraphRunner's pre-replay callback list; if that is not
+  possible start-up fails (install_decode_hook).
+* With decode CUDA graphs disabled (eager decode) that hook never fires, so start-up turns re-plan off with
+  one WARNING and the reason in status() (disable_at_startup); SGLANG_PRISM_REPLAN_STRICT=1 stops the server.
 """
 
 from __future__ import annotations
@@ -76,89 +93,48 @@ from typing import Optional
 import numpy as np
 import torch
 
+from sglang.srt.layers.moe.prism.runtime.config import (  # noqa: F401  (ReplanOpts etc. re-exported)
+    APPLY_COST_ASYNC,
+    APPLY_COST_SYNC,
+    ReplanOpts,
+    ReplanSettings,
+    parse_cpus,
+)
+
 logger = logging.getLogger(__name__)
 
 PROJS = ("gate", "up", "down")
+# Delta-tier unit: 32 consecutive K rows of one (layer, expert, proj).  The MXFP4 store has one E8M0 scale
+# row per 32 K rows (scales [K/32, N]), so a block carries exactly one scale row; the loader also gathers
+# whole 32-row blocks into the static tiers, so a block's rows are contiguous there (see _block_rows).
 BLK = 32
 CODE_ROWS = BLK // 2      # mxfp4 codes rows per block (two k per byte row)
-THR_FLOOR = 1e-18         # kt threshold floor (see register_layer)
-
-# Measured apply cost (s per job = fix + per_gb * GB of H2D) for the gate.  Sync apply: a least-squares
-# fit of apply_s on h2d_bytes over the 137 jobs of the clean final5 flask runs 3-6 gives 0.40 s + 0.22 s/GB;
-# a per-turn regression of decode time on apply steps puts the real decode cost 15% higher (79 ms per apply
-# step vs 69 ms of logged apply_s), hence 0.46 + 0.25.  Async apply: not measured yet (phase B); the
-# estimate is 43 flips x ~1 ms of host work + the H2D sharing PCIe with the decode's warm reads
-# (1 GB at ~25 GB/s).  Override with SGLANG_PRISM_REPLAN_APPLY_COST="fix_s,per_gb".
-APPLY_COST_SYNC = (0.46, 0.25)
-LANDING_DIV = 8           # async apply: landing buffer = cap / 8 blocks per projection (H2D in chunks)
-APPLY_COST_ASYNC = (0.05, 0.05)
-
-
-def parse_cpus(spec: Optional[str]):
-    """'92-93,95' -> {92, 93, 95}; empty / None -> None."""
-    if not spec:
-        return None
-    out = set()
-    for part in str(spec).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            out.update(range(int(a), int(b) + 1))
-        else:
-            out.add(int(part))
-    return out or None
+# kt threshold floor.  kt keeps a pair when max(e, 0) >= thr^2, so a NaN-poisoned pair (energy -> 0) is
+# skipped only if thr > 0; zero thresholds are raised to this at registration.  Its square, 1e-36, is still a
+# normal fp32, so only exact-zero energies are affected (see register_layer).
+THR_FLOOR = 1e-18
+# Routing-frequency floor of the re-solve (about 1/32768, the same in scale() and solve()): an expert the
+# session has not routed keeps a small positive weight, so its regions' objective is scaled down, not to
+# exactly zero, and the Lagrangian pick between such regions stays ordered by their per-call cost.
+F_FLOOR = 3.052e-05
+# Bytes per weight in the MXFP4 store: a 4-bit code (0.5 B) + one E8M0 scale byte per 32 weights = 17/32.
+MXFP4_BYTES_PER_WEIGHT = 0.53125
+# Async apply: H2D landing buffer of cap / LANDING_DIV blocks per projection (a layer's new blocks go
+# through it in chunks); its bytes come out of the delta budget.
+LANDING_DIV = 8
 
 
-@dataclass
-class ReplanOpts:
-    """Overhead controls of the turn re-plan (module docstring).  Every default keeps the old behaviour."""
-    stage_light: bool = False
-    stage_cpus: Optional[set] = None
-    stage_nice: int = 0
-    min_decode_tokens: int = 0
-    fill_at_load: bool = False
-    async_apply: bool = False
-    gate: str = "off"                      # off | skip | shrink
-    apply_cost: tuple = APPLY_COST_SYNC
-    horizon: str = "session"               # session: max(EMA tokens between jobs, decode tokens so far) | next
-    horizon_init: float = 200.0            # decode tokens between jobs, mean of the final5 flask logs (~6800/34)
-    backoff: bool = False
-    prefill_vram: bool = False             # prefill reads fully promoted experts from the delta tier
-
-    @classmethod
-    def from_env(cls, env=None):
-        env = os.environ if env is None else env
-        g = lambda k, d="": env.get(f"SGLANG_PRISM_REPLAN_{k}", d)
-        async_apply = g("ASYNC_APPLY", "0") == "1"
-        cost = g("APPLY_COST")
-        if cost:
-            fix, per_gb = (float(x) for x in cost.split(","))
-        else:
-            fix, per_gb = APPLY_COST_ASYNC if async_apply else APPLY_COST_SYNC
-        gate = g("GATE", "off") or "off"
-        if gate not in ("off", "skip", "shrink"):
-            raise ValueError(f"SGLANG_PRISM_REPLAN_GATE={gate!r}: expected off, skip or shrink")
-        horizon = g("GATE_HORIZON", "session") or "session"
-        if horizon not in ("session", "next"):
-            raise ValueError(f"SGLANG_PRISM_REPLAN_GATE_HORIZON={horizon!r}: expected session or next")
-        return cls(stage_light=g("STAGE_LIGHT", "0") == "1", stage_cpus=parse_cpus(g("STAGE_CPUS")),
-                   stage_nice=int(g("STAGE_NICE", "0") or 0),
-                   min_decode_tokens=int(g("MIN_DECODE_TOKENS", "0") or 0),
-                   fill_at_load=g("FILL_AT_LOAD", "0") == "1", async_apply=async_apply, gate=gate,
-                   apply_cost=(fix, per_gb), horizon=horizon,
-                   horizon_init=float(g("GATE_HORIZON_INIT", "200") or 200), backoff=g("BACKOFF", "0") == "1",
-                   prefill_vram=g("PREFILL_VRAM", "0") == "1")
-
-
-# ── solver (Jun's v4 objective, incremental) ─────────────────────────────────
+# ── solver (planner objective, incremental) ──────────────────────────────────
 class IncSolver:
-    """Vectorized re-solve over the dumped v4 Pareto sets.  lat_c(f) = lat_c * f / f_wiki."""
+    """Vectorized re-solve over the planner's dumped v4 Pareto sets.  lat_c(f) = lat_c * f / f_prior.
 
-    def __init__(self, asset):
+    scan_ns_per_kb: scan cost of a promoted row its static tier still scans (runtime/config.py,
+    SGLANG_PRISM_REPLAN_SCAN_NS_PER_KB; the default 2.0 is one machine's measurement)."""
+
+    def __init__(self, asset, scan_ns_per_kb: float = 2.0):
         a = asset
-        self.lat = a["lat"].astype(np.float64)
+        self.lat0 = a["lat"].astype(np.float64)   # the planner's per-config objective, never modified
+        self.lat = self.lat0                      # lat0 + scan term once set_base ran
         self.pers = a["pers"].astype(np.float64)
         self.reg = a["reg"].astype(np.int64)
         self.hh = a["hh"].astype(np.int64)
@@ -170,25 +146,29 @@ class IncSolver:
         self.budget = float(a["budget"]) - float(a["pinned"])
         self.start = np.searchsorted(self.reg, np.arange(self.R))
         # Promoted rows stay in their static tier, masked (NaN score) but still scanned, unless the whole
-        # region is hot -- then the expert leaves the warm/cold path (dummy id / kt expert mask).  Measured
-        # (fixedcost bench): masked rows keep ~2 ns per dense KB.  Charge it per config so that 90% -> 100%
-        # hot is worth what it saves: lat += f_wiki * SCAN * bytes(promoted rows), zero for an all-hot config.
+        # region is hot -- then the expert leaves the warm path (dummy id; the kt expert mask would do the same
+        # for cold, but it is a no-op in the current kt build, see SGLANG_PRISM_REPLAN_KT_SKIP).  Masked rows
+        # keep about scan_ns_per_kb ns per dense KB.  Charge it per config so that 90% -> 100% hot is worth
+        # what it saves: lat += f_prior * SCAN * bytes(promoted rows), zero for an all-hot config.
         self.hh_base = None
-        self.scan_ns_per_kb = float(__import__("os").environ.get("SGLANG_PRISM_REPLAN_SCAN_NS_PER_KB", "2.0"))
+        self.scan_ns_per_kb = float(scan_ns_per_kb)
 
     def set_base(self, base_hot_rows: np.ndarray, kdim: np.ndarray, ncols: np.ndarray):
-        """base_hot_rows [R], kdim [R] (K of the region), ncols [R]: adds the scan term to every config."""
+        """base_hot_rows [R], kdim [R] (K of the region), ncols [R]: lat = lat0 + the scan term of every config.
+        Idempotent: always derived from the unmodified lat0, so a second call replaces the term."""
         self.hh_base = base_hot_rows
         prom = np.maximum(self.hh - base_hot_rows[self.reg], 0)
         full = self.hh >= kdim[self.reg]
-        kb = prom * ncols[self.reg] * 0.53125 / 1024.0
+        kb = prom * ncols[self.reg] * MXFP4_BYTES_PER_WEIGHT / 1024.0
         f = self.f_old[self.rl, self.re][self.reg]
-        self.lat = self.lat + np.where(full, 0.0, f * self.scan_ns_per_kb * kb)
+        self.lat = self.lat0 + np.where(full, 0.0, f * self.scan_ns_per_kb * kb)
+        self._curve = None                        # region curves are built from lat
         assert np.all(np.diff(self.reg) >= 0)
 
     def _pick(self, lat, lam):
         score = lat + lam * self.pers
         mn = np.minimum.reduceat(score, self.start)
+        # ties within relative 1e-12 / absolute 1e-9 ns of the region minimum: the cheapest one (in VRAM) wins
         hit = np.nonzero(score <= mn[self.reg] * (1 + 1e-12) + 1e-9)[0]
         order = np.lexsort((self.pers[hit], self.reg[hit]))
         c = hit[order]
@@ -198,8 +178,8 @@ class IncSolver:
         idx[self.reg[c[first]]] = c[first]
         return idx
 
-    def scale(self, f_new: np.ndarray, f_floor: float = 3.052e-05) -> np.ndarray:
-        """[R] per-region factor f_new / f_wiki of the objective (same floor as solve)."""
+    def scale(self, f_new: np.ndarray, f_floor: float = F_FLOOR) -> np.ndarray:
+        """[R] per-region factor f_new / f_prior of the objective (same floor as solve)."""
         return np.maximum(f_new[self.rl, self.re], f_floor) / self.f_old[self.rl, self.re]
 
     def _curves(self):
@@ -227,7 +207,8 @@ class IncSolver:
         ok = (j >= 0) & (r_s[np.maximum(j, 0)] == R)
         return np.where(ok, l_s[np.maximum(j, 0)], l_min) * s
 
-    def solve(self, f_new: np.ndarray, f_floor: float = 3.052e-05, iters: int = 50):
+    def solve(self, f_new: np.ndarray, f_floor: float = F_FLOOR, iters: int = 50):
+        """Lagrangian pick under the VRAM budget: bisection on the multiplier (50 halvings of the bracket)."""
         s = self.scale(f_new, f_floor)
         lat = self.lat * s[self.reg]
         lo, hi = 0.0, 1.0
@@ -251,7 +232,8 @@ class IncSolver:
 
 
 def estimate_freq(prior, n0, decode_counts, d_tok, prefill_counts, p_tok, top_k, w_prefill=1.0):
-    """Session routing frequency (sum = top_k per layer): wiki prior worth n0 tokens + decode + prefill."""
+    """Session routing frequency (sum = top_k per layer): calibration prior worth n0 tokens + decode + prefill
+    (a prefill token weighs w_prefill decode tokens)."""
     num = prior * n0 + decode_counts + w_prefill * prefill_counts
     den = n0 + d_tok + w_prefill * p_tok
     f = num / max(den, 1e-9)
@@ -420,11 +402,36 @@ class Job:
     done: threading.Event = field(default_factory=threading.Event)
 
 
+class ReplanFatal(RuntimeError):
+    """An apply failed midway; the server has been told to stop (on_fatal).  Callers only unwind."""
+
+
 class TurnReplanner:
+    """n0: weight of the calibration prior in the routing estimate, in tokens.  settings: every other knob
+    (runtime/config.py ReplanSettings; None = the defaults).  on_fatal(message): the fail-stop action
+    (default runtime/flag_monitor.terminate_server; tests inject one that returns)."""
+
     def __init__(self, asset_path: str, ckpt_dir: str, device, *, budget_bytes: float,
                  num_layers: int, num_experts: int, top_k: int, hidden: int, inter: int,
                  n0: float = 512.0, log_path: Optional[str] = None, fmt=None, enabled: bool = True,
-                 max_stage_blocks: int = 40000):
+                 max_stage_blocks: int = 40000, settings: Optional[ReplanSettings] = None, on_fatal=None):
+        import dataclasses
+
+        settings = ReplanSettings() if settings is None else settings
+        self.settings = settings
+        if on_fatal is None:
+            from sglang.srt.layers.moe.prism.runtime.flag_monitor import terminate_server as on_fatal
+        self.on_fatal = on_fatal
+        self.strict = bool(settings.strict)
+        # observable state (status())
+        self.disabled_reason: Optional[str] = None
+        self.load_fill = "pending"         # pending | ok | failed
+        self.jobs_applied = 0              # fully applied jobs (the load-time fill included)
+        self.jobs_gated = 0                # gated out by SGLANG_PRISM_REPLAN_GATE (nothing moved)
+        self.jobs_failed = 0               # solve / staging failed; nothing applied
+        self.last_error: Optional[str] = None
+        self.hook_installed = False
+        self.async_fallback: Optional[str] = None
         a = dict(np.load(asset_path))
         La = a["f_old"].shape[0]
         if num_layers < La:      # truncated model: keep layers [0, num_layers), scale the expert budget
@@ -450,7 +457,7 @@ class TurnReplanner:
         self.qblk = {p: a[f"qblk_{p}"].astype(np.float32) for p in PROJS}
         self.base_tier = {p: a[f"tier_{p}"] for p in PROJS}
         self.prior = a["f_old"] / a["f_old"].sum(1, keepdims=True) * top_k
-        self.solver = IncSolver(a)
+        self.solver = IncSolver(a, scan_ns_per_kb=settings.scan_ns_per_kb)
         kd = np.array([{0: hidden, 1: hidden, 2: inter}[int(p)] for p in self.solver.rp])
         nc = np.array([{0: inter, 1: inter, 2: hidden}[int(p)] for p in self.solver.rp])
         bh = np.zeros(self.solver.R, np.int64)
@@ -468,9 +475,9 @@ class TurnReplanner:
         # per-(layer, proj) capacity: equal bytes per layer, split evenly over the three projections
         blk_bytes = {p: CODE_ROWS * self.N[p] + self.N[p] for p in PROJS}
         # ASYNC_APPLY needs an H2D landing buffer of LANDING_DIV-th of a (layer, proj) arena per projection; it is
-        # taken out of the delta budget, so the VRAM total stays what SGLANG_PRISM_REPLAN_GB says (8.3 GiB / 43
-        # layers: ~25 MB, 0.3% of the delta tier).
-        if os.environ.get("SGLANG_PRISM_REPLAN_ASYNC_APPLY", "0") == "1":
+        # taken out of the delta budget, so the VRAM total stays what SGLANG_PRISM_REPLAN_GB says (for example
+        # 8.3 GiB over 43 layers: ~25 MB, 0.3% of the delta tier).
+        if settings.opts.async_apply:
             budget_bytes = budget_bytes * (1.0 - 1.0 / (LANDING_DIV * num_layers))
         per_lp = budget_bytes / num_layers / 3
         self.cap = {p: max(1, int(per_lp // blk_bytes[p])) for p in PROJS}
@@ -487,10 +494,11 @@ class TurnReplanner:
         self.stats: list = []
         self._last_prefill = None
         self.max_jobs = 0          # 0 = unlimited (parity tests freeze the placement after N jobs)
-        # bounded migration per job (MB of H2D; the load-time fill is unbounded) and per decode step
-        self.max_job_bytes = float(os.environ.get("SGLANG_PRISM_REPLAN_MAX_JOB_MB", "1024")) * 2 ** 20
-        self.layers_per_step = int(os.environ.get("SGLANG_PRISM_REPLAN_LAYERS_PER_STEP", "6"))
-        self.w_prefill = float(os.environ.get("SGLANG_PRISM_REPLAN_W_PREFILL", "1.0"))
+        # bounded migration per job (MB of H2D; the load-time fill is unbounded) and, for the default apply,
+        # layers switched per decode step (bounds the per-step stall; 0 = all layers in one step)
+        self.max_job_bytes = float(settings.max_job_mb) * 2 ** 20
+        self.layers_per_step = int(settings.layers_per_step)
+        self.w_prefill = float(settings.w_prefill)       # prefill token weight in the routing estimate
         self._rowmap: dict = {}
         self._in_prefill = False
         self._dtiers: dict = {}
@@ -503,19 +511,21 @@ class TurnReplanner:
                              torch.empty(self.cap[p], self.N[p], dtype=torch.uint8, device=self.device))
                          for p in PROJS}
         # ── overhead controls (ReplanOpts; all off by default) ──
-        self.opts = ReplanOpts.from_env()
+        self.opts = dataclasses.replace(settings.opts)    # own copy: an async fallback edits it
         self._rid = np.zeros((self.L, self.E, 3), np.int64)       # region id of (layer, expert, proj)
         self._rid[self.solver.rl, self.solver.re, self.solver.rp] = np.arange(self.solver.R)
         self._base_hot = bh
         self._min_tokens_now = self.opts.min_decode_tokens
         self._last_job_dtok = 0.0
-        self._tok_ema = float(self.opts.horizon_init)
+        self._tok_ema = float(self.opts.horizon_init)    # EMA (weight 1/2) of decode tokens between jobs
         self._last_job_start_tok = None
         self.n_deferred = 0
         self._stage_buf = None             # persistent pinned staging (light mode)
         self._stage_free = None            # event: the last job's H2D reads of the staging are done
         cuda = self.device.type == "cuda"
         if self.opts.stage_light:
+            # one spare block per projection (a key with no adds still gets a 1-block view) + 64 B alignment
+            # of the 6 views (codes + scales x 3 projections)
             slack = 3 * (max(blk_bytes.values()) + 64) + 6 * 64
             try:
                 self._stage_buf = torch.empty(int(self.max_job_bytes) + slack, dtype=torch.uint8, pin_memory=cuda)
@@ -544,7 +554,7 @@ class TurnReplanner:
         self._pv_keep: dict = {}
         self._pv_s: dict = {}
         self._pv_nocold: dict = {}         # experts without cold rows (the only ones that can move when kt runs cold)
-        self._kt_decode_skip = True
+        self._kt_decode_skip = bool(settings.kt_skip)
         if self.opts != ReplanOpts():
             logger.info("[prism] turn re-plan overhead controls: %s", self.opts)
         logger.info("[prism] turn re-plan: delta tier %.2f GB, cap blocks/layer gate %d up %d down %d, n0 %g",
@@ -634,8 +644,9 @@ class TurnReplanner:
             for tier in (1, 2):
                 self._block_rows(layer, p, tier)
         self._ktmask[layer] = None
-        kt_skip = __import__("os").environ.get("SGLANG_PRISM_REPLAN_KT_SKIP", "1") == "1"
-        self._kt_decode_skip = kt_skip        # with PREFILL_VRAM the mask may exist for prefill only
+        # SGLANG_PRISM_REPLAN_KT_SKIP (default off): kt's per-expert mask has no effect on the MXFP4 tile cold
+        # class in the current kt build, so it would skip nothing; it stays off until kt honours the mask there.
+        kt_skip = self._kt_decode_skip        # with PREFILL_VRAM the mask may exist for prefill only
         if (kt_skip or self.opts.prefill_vram) and cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
             m = torch.zeros(self.E, dtype=torch.uint8, pin_memory=dev.type == "cuda")
             try:
@@ -890,7 +901,7 @@ class TurnReplanner:
         job.tokens = int(d_tok)
         if not prior_only:
             if self._last_job_start_tok is not None and d_tok > self._last_job_start_tok:
-                self._tok_ema = 0.5 * self._tok_ema + 0.5 * (d_tok - self._last_job_start_tok)
+                self._tok_ema = 0.5 * self._tok_ema + 0.5 * (d_tok - self._last_job_start_tok)   # EMA weight 1/2
             self._last_job_start_tok = d_tok
             self._last_job_dtok = d_tok
         cur = {key: list(a.content) for key, a in
@@ -1060,7 +1071,7 @@ class TurnReplanner:
 
     def _poison_batch(self, l, p, blocks):
         """NaN the static-tier score rows of these blocks (one gather + one scatter per tier)."""
-        if not blocks or os.environ.get("SGLANG_PRISM_REPLAN_DEBUG_NOPOISON") == "1":
+        if not blocks or self.settings.debug_nopoison:
             return
         eb = np.array(blocks, np.int64)
         tiers = self.base_tier[p][l, eb[:, 0], eb[:, 1]]
@@ -1241,7 +1252,7 @@ class TurnReplanner:
         """Poison (NaN) / restore the static-tier score rows of these blocks.  Warm tables (device): enqueued
         on the current (decode) stream from pinned sources, originals from the host snapshot.  Cold tables
         (host, kt): written directly (the caller has waited for the previous step)."""
-        if not blocks or os.environ.get("SGLANG_PRISM_REPLAN_DEBUG_NOPOISON") == "1" and poison:
+        if not blocks or (self.settings.debug_nopoison and poison):
             return []
         keep = []
         eb_all = np.array(blocks, np.int64)
@@ -1283,7 +1294,20 @@ class TurnReplanner:
         return keep
 
     def _flip_layer(self, job, l, plans, ev_build):
-        """Decode stream, between two steps: switch layer l to the content built on the side stream."""
+        """Decode stream, between two steps: switch layer l to the content built on the side stream.  Any
+        exception here leaves the layer half switched and is fatal (_apply_fatal)."""
+        try:
+            return self._flip_layer_inner(job, l, plans, ev_build)
+        except Exception as err:
+            self._apply_fatal(f"async apply (switch) of layer {l}", err)
+
+    def _flip_layer_inner(self, job, l, plans, ev_build):
+        # Consistency point: everything a decode step reads changes between two steps.  Device state (arena
+        # codes / scales, k_index, row_off, warm score tables, warm skip vectors, prefill masks) is written on
+        # the decode stream after main.wait_event(ev_build), so the next replay, enqueued on the same stream
+        # after this hook, sees all of it and the previous step none of it.  Host state that kt reads during
+        # a step (cold score tables, kt expert mask) is written only after the host waited for the previous
+        # step (_needs_host), and before the next replay is enqueued.
         main = torch.cuda.current_stream(self.device)
         if self._needs_host(l, plans):
             ev = torch.cuda.Event()
@@ -1315,11 +1339,15 @@ class TurnReplanner:
 
     def _async_fallback(self, why: str) -> None:
         """Switch to the default (sync) apply for the rest of the run; logged once.  Nothing half-applied:
-        a build only writes the scratch / landing buffers, the arena changes at the flip."""
-        if self.opts.async_apply:
+        a build only writes the scratch / landing buffers, the arena changes at the flip.  Strict mode: a
+        fallback is a failure (the measured configuration would not be the requested one)."""
+        was = self.opts.async_apply
+        if was:
             logger.warning("[prism] turn re-plan: async apply unavailable (%s); using the default apply", why)
         self.opts.async_apply = False
         self.async_fallback = why
+        if was and self.strict:
+            self._stop(f"turn re-plan async apply fell back to the default apply ({why}) in strict mode")
 
     def _init_apply(self, job):
         if not hasattr(job, "pending"):
@@ -1366,9 +1394,9 @@ class TurnReplanner:
         in the delta tier; kt expert mask when every cold block of all three projections is."""
         if l not in self._wskip:
             return None
-        # SGLANG_PRISM_REPLAN_WARM_SKIP=0: never take fully promoted experts off the warm/kt path (the fix3
-        # behaviour; with SGLANG_PRISM_REPLAN_KT_SKIP=0 and SCAN_NS_PER_KB=0 the re-plan equals fix3).
-        if __import__("os").environ.get("SGLANG_PRISM_REPLAN_WARM_SKIP", "1") != "1":
+        # SGLANG_PRISM_REPLAN_WARM_SKIP=0: never take fully promoted experts off the warm/kt path (row-level
+        # masking only; with KT_SKIP=0 and SCAN_NS_PER_KB=0 that is the original row-level re-plan).
+        if not self.settings.warm_skip:
             return 0, 0, 0
         promoted = {}
         for p in PROJS:
@@ -1399,7 +1427,8 @@ class TurnReplanner:
                 self._ktmask_saved[l] = torch.as_tensor(fc.astype(np.uint8))
             else:
                 self._ktmask[l].copy_(torch.as_tensor(fc.astype(np.uint8)))
-        out = int(fgu.sum()), int(fdn.sum()), int(fc.sum())       # host counts: no device read
+        kt_on = self._ktmask.get(l) is not None and self._kt_decode_skip
+        out = int(fgu.sum()), int(fdn.sum()), int(fc.sum()) if kt_on else 0    # host counts: no device read
         self.__dict__.setdefault("_skip_host", {})[l] = out
         return out
 
@@ -1483,23 +1512,32 @@ class TurnReplanner:
         steps, bounding the per-step stall); returns the stats row once the whole job is applied."""
         t0 = time.perf_counter()
         cuda = self.device.type == "cuda"
-        if cuda:
-            torch.cuda.synchronize()          # every stream: in-flight replays (and their kt host nodes) done
         if not hasattr(job, "pending"):
             job.pending = sorted({l for l, _ in job.target})
             job.apply_s = 0.0; job.nadd = job.nrem = 0; job.steps = 0; job.max_step_s = 0.0
             job.built = None; job.keep = []
         todo = job.pending if layers is None else [l for l in job.pending if l in set(layers)]
-        for l in todo:
-            for p in PROJS:
-                if (l, p) in job.target:
-                    na, nr = self._apply_key(job, l, p)
-                    job.nadd += na; job.nrem += nr
-            self._update_skips(l)
-            self._update_prefill_set(l)
+        # Consistency point: the device is idle (synchronize on every stream: in-flight replays and their kt
+        # work are done) and no step starts before this returns (it runs before the next replay is enqueued,
+        # and synchronizes again at the end).  Restore, copies, row_off / k_index, poison and skip masks of a
+        # layer all land in that window.  An exception in it can leave a layer whose data and masks disagree
+        # (rows computed twice or not at all): fatal in every mode.
+        l = None
+        try:
+            if cuda:
+                torch.cuda.synchronize()
+            for l in todo:
+                for p in PROJS:
+                    if (l, p) in job.target:
+                        na, nr = self._apply_key(job, l, p)
+                        job.nadd += na; job.nrem += nr
+                self._update_skips(l)
+                self._update_prefill_set(l)
+            if cuda:
+                torch.cuda.synchronize()
+        except Exception as err:
+            self._apply_fatal(f"apply of layer {l}" if l is not None else "apply (device sync)", err)
         job.pending = [l for l in job.pending if l not in set(todo)]
-        if cuda:
-            torch.cuda.synchronize()
         dt = time.perf_counter() - t0
         job.apply_s += dt; job.steps += 1; job.max_step_s = max(job.max_step_s, dt)
         if job.pending:
@@ -1520,6 +1558,10 @@ class TurnReplanner:
         if self.opts != ReplanOpts():                # new fields only when an overhead control is on
             row.update(mode=mode, stage_mode=getattr(job, "stage_mode", None), gate=job.gate,
                        deferred=self.n_deferred, min_tokens=self._min_tokens_now)
+        if mode == "skipped":
+            self.jobs_gated += 1
+        else:
+            self.jobs_applied += 1
         self.stats.append(row)
         if self.log_path:
             with open(self.log_path, "a") as fh:
@@ -1564,14 +1606,22 @@ class TurnReplanner:
         self.start_job()
 
     def _initial_fill(self) -> None:
+        """Prior-only fill (job 1).  A failed solve / staging leaves the delta tier empty (later jobs can still
+        fill it): load_fill = "failed", re-plan stays on.  Any other exception turns re-plan off."""
         try:
             job = self.start_job(sync=True, prior_only=True)
             self._job = None
             if job.error is None:
                 self.apply_job(job)
-        except Exception:
-            logger.exception("[prism] turn re-plan initial fill failed; re-plan disabled")
-            self.enabled = False
+                self.load_fill = "ok"
+            else:
+                self.load_fill = "failed"
+                self._job_failed(job, "load-time fill")
+        except ReplanFatal:
+            self.load_fill = "failed"
+        except Exception as err:
+            self.load_fill = "failed"
+            self._fail("load-time fill", err)
         self._initialized = True
 
     def on_decode_step(self) -> None:
@@ -1586,6 +1636,7 @@ class TurnReplanner:
             if job is not None and job.done.is_set():
                 if job.error is not None:
                     self._job = None
+                    self._job_failed(job, f"job {job.seq}")
                     return
                 if job.skipped:                   # gated out: nothing moves, no device sync
                     self._init_apply(job)
@@ -1602,9 +1653,67 @@ class TurnReplanner:
                     if getattr(self, "_turn_pending", False) and not (self.max_jobs and self._seq >= self.max_jobs):
                         self._turn_pending = False
                         self.start_job()          # a turn boundary passed while that job was in flight
-        except Exception:
-            logger.exception("[prism] turn re-plan step hook failed; re-plan disabled")
+        except ReplanFatal:
+            return                                # an apply failed: already logged and stopping
+        except Exception as err:
+            self._fail("decode step hook", err)
+
+    # ── failure handling (module docstring, "Configuration and failures") ────────
+    def _stop(self, message: str, exc: Optional[BaseException] = None) -> None:
+        """Fail-stop: one CRITICAL line, then on_fatal (terminate_server: stops the server process tree)."""
+        self.enabled = False
+        if self.disabled_reason is None:
+            self.disabled_reason = message
+        logger.critical("[prism] %s", message, exc_info=exc)
+        self.on_fatal(message)
+
+    def _apply_fatal(self, what: str, err: BaseException) -> None:
+        """A failure inside an apply: the placement may be inconsistent.  Fatal regardless of strict mode."""
+        self.last_error = f"{what}: {err!r}"
+        self.disabled_reason = f"fatal: {self.last_error}"
+        self._stop(f"turn re-plan FATAL: {what} failed ({err!r}); the layer's delta-tier data and static-tier "
+                   f"masks may disagree (rows computed twice or not at all), so the server stops. Restart it; "
+                   f"unset SGLANG_PRISM_REPLAN_GB to serve without re-plan.", exc=err)
+        raise ReplanFatal(self.last_error) from err
+
+    def _fail(self, what: str, err: BaseException) -> None:
+        """A re-plan failure outside an apply: re-plan off (one WARNING), the placement as last applied stays.
+        Strict mode: fail-stop."""
+        self.last_error = f"{what}: {err!r}"
+        if self.enabled:
             self.enabled = False
+            self.disabled_reason = self.last_error
+            logger.warning("[prism] turn re-plan disabled: %s failed (%r); the placement as last applied stays",
+                           what, err, exc_info=err)
+        if self.strict:
+            self._stop(f"turn re-plan failure in strict mode: {self.last_error}")
+
+    def _job_failed(self, job, what: str) -> None:
+        """A job whose solve / staging failed (job.error): nothing was applied; dropped.  Strict: fail-stop."""
+        self.jobs_failed += 1
+        self.last_error = f"{what}: {job.error}"
+        logger.warning("[prism] turn re-plan %s failed (%s); dropped, placement unchanged", what, job.error)
+        if self.strict:
+            self._stop(f"turn re-plan failure in strict mode: {self.last_error}")
+
+    def disable_at_startup(self, reason: str) -> None:
+        """Re-plan cannot run in this server configuration: off before any fill, one WARNING, `reason` in
+        status()["disabled_reason"].  Strict mode: fail-stop."""
+        self.enabled = False
+        self.disabled_reason = reason
+        if self.strict:
+            self._stop(f"turn re-plan cannot run (strict mode): {reason}")
+            return
+        logger.warning("[prism] turn re-plan disabled: %s", reason)
+
+    def status(self) -> dict:
+        """Observable state for the runtime / benchmarks (PrismRuntime.replan_status())."""
+        return {"enabled": bool(self.enabled), "disabled_reason": self.disabled_reason, "strict": self.strict,
+                "hook_installed": self.hook_installed, "load_fill": self.load_fill,
+                "jobs_applied": self.jobs_applied, "jobs_gated": self.jobs_gated,
+                "jobs_deferred": self.n_deferred, "jobs_failed": self.jobs_failed, "last_error": self.last_error,
+                "async_apply": bool(self.opts.async_apply), "async_fallback": self.async_fallback,
+                "kt_skip": bool(self._kt_decode_skip)}
 
     def _after_job(self, job) -> None:
         """SGLANG_PRISM_REPLAN_BACKOFF: after a gated-out job the next solve waits for EMA(decode tokens
@@ -1619,13 +1728,19 @@ class TurnReplanner:
             self._min_tokens_now = self.opts.min_decode_tokens
 
     def _skip_counts(self):
+        """Experts taken off the warm GEMV per phase; "kt" only with SGLANG_PRISM_REPLAN_KT_SKIP=1 (off, the kt
+        mask skips nothing in this kt build, so no count is reported)."""
         if self.opts.async_apply:                  # host copies (a device read would wait for the decode stream)
             h = getattr(self, "_skip_host", {})
-            return {"warm_gu": sum(v[0] for v in h.values()), "warm_dn": sum(v[1] for v in h.values()),
-                    "kt": sum(v[2] for v in h.values()) if any(m is not None for m in self._ktmask.values()) else 0}
+            out = {"warm_gu": sum(v[0] for v in h.values()), "warm_dn": sum(v[1] for v in h.values())}
+            if self._kt_decode_skip:
+                out["kt"] = sum(v[2] for v in h.values()) if any(m is not None for m in self._ktmask.values()) else 0
+            return out
         gu = sum(int(v[0].sum()) for v in self._wskip.values()); dn = sum(int(v[1].sum()) for v in self._wskip.values())
-        kt = sum(int(m.sum()) for m in self._ktmask.values() if m is not None)
-        return {"warm_gu": gu, "warm_dn": dn, "kt": kt}
+        out = {"warm_gu": gu, "warm_dn": dn}
+        if self._kt_decode_skip:
+            out["kt"] = sum(int(m.sum()) for m in self._ktmask.values() if m is not None)
+        return out
 
     def placement_dump(self, path: str) -> None:
         """Current delta content as JSON {layer: {proj: [[e, blk], ...]}} (for the static parity plan)."""
@@ -1634,21 +1749,19 @@ class TurnReplanner:
             json.dump(out, fh)
 
 
-def install_decode_hook(rp: TurnReplanner) -> bool:
+def install_decode_hook(rp: TurnReplanner, register=None) -> None:
+    """Run rp.on_decode_step() before every decode CUDA-graph replay, through the graph runner's pre-replay
+    callback list (decode_cuda_graph_runner.register_pre_replay_callback; `register` overrides it in tests).
+    Re-plan applies only there, so if the callback cannot be registered start-up fails here instead of
+    serving with re-plan "on" and never applied."""
     try:
-        from sglang.srt.model_executor.runner import decode_cuda_graph_runner as m
-    except Exception:
-        logger.warning("[prism] turn re-plan: decode graph runner not importable; no hook")
-        return False
-    cls = m.DecodeCudaGraphRunner
-    if getattr(cls.execute, "_prism_replan_hook", False):
-        return True
-    orig = cls.execute
-
-    def execute(self, forward_batch, *a, **kw):
-        rp.on_decode_step()
-        return orig(self, forward_batch, *a, **kw)
-
-    execute._prism_replan_hook = True
-    cls.execute = execute
-    return True
+        if register is None:
+            from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+                register_pre_replay_callback as register,
+            )
+        register(rp.on_decode_step)
+    except Exception as err:
+        raise RuntimeError(
+            "[prism] turn re-plan is on (SGLANG_PRISM_REPLAN_GB > 0) but its decode pre-replay hook could not "
+            f"be installed ({err!r}); refusing to start with re-plan never applied") from err
+    rp.hook_installed = True

@@ -13,11 +13,14 @@ from test_turn_replan_gpu import (BASE, DIMS, GRID, LAM, NG, P, PMAX, RENORM, _c
 @cuda_required
 @kt_required
 @pytest.mark.parametrize("thr", [0.05])
-def test_whole_expert_promotion_skips_warm_and_kt(tmp_path, thr):
+def test_whole_expert_promotion_skips_warm_and_kt(tmp_path, monkeypatch, thr):
     """Every non-hot block of experts 1..4 promoted (not expert 0: kt needs it to keep cold rows): those
     experts leave the warm GEMV (dummy id) and kt (expert mask).  Decode is bit-identical to the same
     placement served by the poison path alone (the mechanism validated above) and matches the static plan
-    where they are all-hot; prefill (masks off, delta off) is bit-identical to the base plan."""
+    where they are all-hot; prefill (masks off, delta off) is bit-identical to the base plan.
+    The kt expert mask is opt-in (SGLANG_PRISM_REPLAN_KT_SKIP, default off: a no-op on the MXFP4 tile cold
+    class in the current kt build, so this checks only that setting it changes nothing)."""
+    monkeypatch.setenv("SGLANG_PRISM_REPLAN_KT_SKIP", "1")
     w = _weights()
     calib, cpath = _calib(tmp_path, thr)
     from sglang.srt.layers.moe.prism.numa import numa_node_count

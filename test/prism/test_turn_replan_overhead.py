@@ -24,14 +24,7 @@ from sglang.srt.layers.moe.prism import turn_replan as tr
 
 L, E, TOPK, H, I, P, N = base.L, base.E, base.TOPK, base.H, base.I, base.P, base.N
 
-_ENVS = ("STAGE_LIGHT", "STAGE_CPUS", "STAGE_NICE", "MIN_DECODE_TOKENS", "FILL_AT_LOAD", "ASYNC_APPLY", "GATE",
-         "APPLY_COST", "GATE_HORIZON", "GATE_HORIZON_INIT", "BACKOFF")
-
-
-@pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    for k in _ENVS:
-        monkeypatch.delenv(f"SGLANG_PRISM_REPLAN_{k}", raising=False)
+S = base.settings          # ReplanSettings from SGLANG_PRISM_REPLAN_* pairs (turn_replan.py reads no env)
 
 
 def _recorder(dec_tokens, pf_tokens=0, seed=0):
@@ -73,9 +66,8 @@ def test_default_log_row_unchanged(tmp_path):
 
 
 # ── evidence gate ──────────────────────────────────────────────────────────
-def test_evidence_gate_defers_warmup_and_carries_evidence(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS", "32")
-    rp, _, _ = base._replanner(tmp_path)
+def test_evidence_gate_defers_warmup_and_carries_evidence(tmp_path):
+    rp, _, _ = base._replanner(tmp_path, settings=S(MIN_DECODE_TOKENS=32))
     rp.apply_job(rp.start_job(sync=True, prior_only=True))          # load-time fill
     seq0 = rp._seq
     rp.recorder = _recorder(3, pf_tokens=50)                         # warm-up: 3 decode tokens
@@ -98,8 +90,7 @@ def test_evidence_gate_off_by_default(tmp_path):
 
 # ── load-time fill ─────────────────────────────────────────────────────────
 def test_fill_at_load_runs_at_last_layer_registration(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_FILL_AT_LOAD", "1")
-    rp, _, _ = base._replanner(tmp_path)
+    rp, _, _ = base._replanner(tmp_path, settings=S(FILL_AT_LOAD=1))
     assert not rp._initialized
     calls = []
     monkeypatch.setattr(rp, "_initial_fill", lambda: calls.append(len(rp.arenas)) or setattr(rp, "_initialized", True))
@@ -175,13 +166,9 @@ class _NpReader(base.FakeReader):
         return c.numpy(), s.numpy()
 
 
-def test_light_staging_equals_default(tmp_path, monkeypatch):
+def test_light_staging_equals_default(tmp_path):
     def staged(light):
-        if light:
-            monkeypatch.setenv("SGLANG_PRISM_REPLAN_STAGE_LIGHT", "1")
-        else:
-            monkeypatch.delenv("SGLANG_PRISM_REPLAN_STAGE_LIGHT", raising=False)
-        rp, _, _ = base._replanner(tmp_path)
+        rp, _, _ = base._replanner(tmp_path, settings=S(STAGE_LIGHT=1) if light else None)
         rp.reader = _NpReader()
         g = torch.Generator().manual_seed(3)
         for l in range(L):
@@ -231,18 +218,16 @@ def test_region_objective_bounds_solver(tmp_path):
     assert np.allclose(s.region_lat(np.zeros(s.R, np.int64), sc), s.region_lat(np.full(s.R, -5), sc))
 
 
-def _gated_job(tmp_path, monkeypatch, gate, cost):
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_GATE", gate)
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_APPLY_COST", cost)
-    rp, tables, _ = base._replanner(tmp_path)
+def _gated_job(tmp_path, gate, cost, **env):
+    rp, tables, _ = base._replanner(tmp_path, settings=S(GATE=gate, APPLY_COST=cost, **env))
     rp.apply_job(rp.start_job(sync=True, prior_only=True))
     rp.recorder = _recorder(300, seed=5)
     before = {k: list(a.content) for k, a in ((((l, p)), rp.arenas[l][p]) for l in range(L) for p in P)}
     return rp, rp.start_job(sync=True), before
 
 
-def test_gate_skip_at_prohibitive_cost(tmp_path, monkeypatch):
-    rp, job, before = _gated_job(tmp_path, monkeypatch, "skip", "1e9,0")
+def test_gate_skip_at_prohibitive_cost(tmp_path):
+    rp, job, before = _gated_job(tmp_path, "skip", "1e9,0")
     assert job.skipped and job.gate["run"] is False and job.gate["gain_us_per_tok"] > 0
     assert all(not v for v in job.adds.values()) and all(not v for v in job.removes.values())
     rp._job = job; rp._initialized = True
@@ -251,19 +236,18 @@ def test_gate_skip_at_prohibitive_cost(tmp_path, monkeypatch):
     assert {k: list(a.content) for k, a in (((l, p), rp.arenas[l][p]) for l in range(L) for p in P)} == before
 
 
-def test_gate_free_cost_equals_off(tmp_path, monkeypatch):
-    rp, job, _ = _gated_job(tmp_path, monkeypatch, "skip", "0,0")
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_GATE", "off")
-    rp2, job2, _ = _gated_job(tmp_path, monkeypatch, "off", "0,0")
+def test_gate_free_cost_equals_off(tmp_path):
+    rp, job, _ = _gated_job(tmp_path, "skip", "0,0")
+    rp2, job2, _ = _gated_job(tmp_path, "off", "0,0")
     assert not job.skipped and job.gate["run"] and job2.gate is None
     assert job.adds == job2.adds and job.target == job2.target
 
 
-def test_gate_shrink_keeps_paying_regions(tmp_path, monkeypatch):
-    rp0, job0, _ = _gated_job(tmp_path, monkeypatch, "off", "0,0")
+def test_gate_shrink_keeps_paying_regions(tmp_path):
+    rp0, job0, _ = _gated_job(tmp_path, "off", "0,0")
     full = sum(len(v) for v in job0.adds.values())
     # per-GB cost chosen so that some regions pay and some do not
-    rp, job, before = _gated_job(tmp_path, monkeypatch, "shrink", "0,1e-6")
+    rp, job, before = _gated_job(tmp_path, "shrink", "0,1e-6")
     g = job.gate
     n = sum(len(v) for v in job.adds.values())
     if g["run"]:
@@ -274,13 +258,12 @@ def test_gate_shrink_keeps_paying_regions(tmp_path, monkeypatch):
     else:
         assert n == 0
     # a cost no region can pay -> nothing
-    rp2, job2, _ = _gated_job(tmp_path, monkeypatch, "shrink", "0,1e12")
+    rp2, job2, _ = _gated_job(tmp_path, "shrink", "0,1e12")
     assert job2.skipped and sum(len(v) for v in job2.adds.values()) == 0
 
 
-def test_backoff_after_skip(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_BACKOFF", "1")
-    rp, job, _ = _gated_job(tmp_path, monkeypatch, "skip", "1e9,0")
+def test_backoff_after_skip(tmp_path):
+    rp, job, _ = _gated_job(tmp_path, "skip", "1e9,0", BACKOFF=1)
     rp._job = job; rp._initialized = True
     rp.on_decode_step()
     assert rp._min_tokens_now == int(rp._tok_ema * 2)
@@ -322,8 +305,7 @@ def test_layout_plan_reproduces_sync_layout(tmp_path):
 def _pv_replanner(tmp_path, monkeypatch, full_experts=(1, 4)):
     """Replanner whose delta tier holds every host block of `full_experts` (all three projections) plus a
     partial expert 6 (one block) -- 6 must not count as fully promoted."""
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_PREFILL_VRAM", "1")
-    rp, tables, _ = base._replanner(tmp_path, gb_frac=2.0)
+    rp, tables, _ = base._replanner(tmp_path, gb_frac=2.0, settings=S(PREFILL_VRAM=1))
     for l in range(L):
         rp._pv_host[l] = np.zeros(E, bool)
         rp._pv_keep[l] = torch.ones(E, dtype=torch.bool)
@@ -437,10 +419,9 @@ def test_executor_wiring_source():
 
 
 # ── async apply: VRAM-neutral landing, clean fallback ──────────────────────
-def test_async_landing_comes_out_of_the_delta_budget(tmp_path, monkeypatch):
+def test_async_landing_comes_out_of_the_delta_budget(tmp_path):
     rp0, _, _ = base._replanner(tmp_path)
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_ASYNC_APPLY", "1")
-    rp1, _, _ = base._replanner(tmp_path)                       # CPU device: setup falls back, logged
+    rp1, _, _ = base._replanner(tmp_path, settings=S(ASYNC_APPLY=1))   # CPU device: setup falls back, logged
     assert not rp1.opts.async_apply and "no CUDA device" in rp1.async_fallback
     land = sum(max(1, rp1.cap[p] // tr.LANDING_DIV) * rp1.blk_bytes[p] for p in P) * L
     arena0 = sum(rp0.cap[p] * rp0.blk_bytes[p] for p in P) * L

@@ -106,6 +106,20 @@ def _sglang_capture_mode() -> bool:
     return get_is_capture_mode()
 
 
+def _decode_graphs_disabled() -> bool:
+    """Decode CUDA graphs disabled (eager decode): the same check capture_decode_graph makes. False when the
+    config is not published (unit tests, profilers) or the module is unavailable."""
+    try:
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+    except Exception:
+        return False
+    return check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED)
+
+
 class _PrismRuntime(PrismRuntime):
     """Legacy constructor; singleton and live integration bindings stay here."""
 
@@ -116,6 +130,7 @@ class _PrismRuntime(PrismRuntime):
             warm_kt_enabled=lambda fmt: _warm_kt_enabled(fmt),
             hybrid_local_node=lambda device: _hybrid_local_node(device),
             capture_mode_fn=lambda: _sglang_capture_mode,
+            decode_graphs_disabled=_decode_graphs_disabled,
         ))
 
 
