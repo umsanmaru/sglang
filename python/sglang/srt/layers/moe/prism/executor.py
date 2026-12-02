@@ -428,6 +428,14 @@ class PrismExecutor:
         self._layer_warm_kt[layer_idx] = warm_kt is not None
 
     # ── 모드 결정 ──────────────────────────────────────────────────────────
+    def _graph_flow(self) -> bool:
+        """graph-safe 경로인가 (캡처 중 / 캡처 워밍업 / 강제)."""
+        return (
+            torch.cuda.is_current_stream_capturing()
+            or self._force_graph_path
+            or self._capture_mode_fn()
+        )
+
     def _plan_cold_channel(self, m: int, topk_ids: torch.Tensor, *,
                            needs_host_ids: bool = True) -> _ColdChannel:
         """cold 호출을 내보낼 통로를 고른다 (graph-safe 여부와 그 귀결).
@@ -436,11 +444,7 @@ class PrismExecutor:
         (순수 GPU prefill: cold가 GPU로 가고 hybrid·warm-CPU도 없다). 그때 blocking
         D2H는 큐에 쌓인 GPU 작업을 비우기만 하므로 건너뛴다 (qwen 레인, 2026-10-30).
         """
-        graph_flow = (
-            torch.cuda.is_current_stream_capturing()
-            or self._force_graph_path
-            or self._capture_mode_fn()
-        )
+        graph_flow = self._graph_flow()
         # cold stream 통합: graph 경로는 필수(호출이 kt host node로 캡처돼야
         # 함), eager는 생성자 opt-in.
         use_cold_stream = graph_flow or self._cold_stream
@@ -616,6 +620,8 @@ class PrismExecutor:
         두 phase가 같은 네 걸음을 밟는다: 관측 → CPU 몫 개시 → GPU 티어 발행 →
         CPU 몫 합류 → rejoin. 실행 모드는 상단의 `_plan_flow()`가 전부 확정한다.
         """
+        if self._flag_sync and layer_idx == min(self._tiers) and not self._graph_flow():
+            self._flag_check()
         tiers = self._tiers[layer_idx]
         dims = self._plan.dims
         inter, h = dims.intermediate_size, dims.hidden_size
@@ -841,6 +847,18 @@ class PrismExecutor:
         return cold_p, warm_p
 
     # ── dispatch: FLAG_SYNC ──────────────────────────────────────────────
+    def _flag_check(self) -> None:
+        """Surface a flag-sync coordinator error (kt task exception, or the watchdog writing `done`
+        itself after KT_FLAG_TIMEOUT_MS). Graph replay runs no Python, so this runs at the first MoE
+        layer of every eager forward (every prefill, and eager decode); flag-sync itself is graph-only.
+
+        On error it raises: the cold partial of at least one graph decode step since the last check
+        was undefined, and with the watchdog a kt task may still be running and write into the
+        staging buffers later. Continuing would serve wrong values, so the forward fails. Under
+        SGLang a forward exception ends the scheduler process and the server shuts down (fail-stop);
+        restart it, or run with SGLANG_PRISM_FLAG_SYNC=0 to use the host-node path."""
+        self._cold.flag_check()
+
     def _cold_flag_submit(self, layer_idx: int, port: _PhasePorts, x: torch.Tensor,
                           topk_ids: torch.Tensor, flow: _LayerFlow) -> int:
         """[입력 D2H] → [doorbell memop]. 반환은 collect가 기다릴 site id.
