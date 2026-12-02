@@ -121,6 +121,11 @@ _ENV_REPLAN_WARM_SKIP = "SGLANG_PRISM_REPLAN_WARM_SKIP"
 _ENV_REPLAN_SCAN_NS_PER_KB = "SGLANG_PRISM_REPLAN_SCAN_NS_PER_KB"
 # Tests only: 1 = do not poison the static rows of promoted blocks (negative control: rows run twice).
 _ENV_REPLAN_DEBUG_NOPOISON = "SGLANG_PRISM_REPLAN_DEBUG_NOPOISON"
+# Where a job reads the promoted blocks that come from the cold tier: auto (default) = kt's in-memory cold slab
+# when its layout is known (cold_slab_reader.py: kt_tile_k2_mxfp4) and a start-up self-check against the
+# checkpoint passes, else the checkpoint (SGLANG_PRISM_REPLAN_CKPT); slab = the slab or start-up fails;
+# file = always the checkpoint.  Warm-tier blocks come from the warm store either way.
+_ENV_REPLAN_COLD_SOURCE = "SGLANG_PRISM_REPLAN_COLD_SOURCE"
 # Overhead controls (ReplanOpts below; all default off = the original behaviour):
 # 1 = the staging thread reads with pread + numpy into one pinned buffer (no torch CPU kernels).
 _ENV_REPLAN_STAGE_LIGHT = "SGLANG_PRISM_REPLAN_STAGE_LIGHT"
@@ -243,11 +248,15 @@ class ReplanSettings:
     warm_skip: bool = True
     scan_ns_per_kb: float = 2.0
     debug_nopoison: bool = False
+    cold_source: str = "auto"          # auto | slab | file (SGLANG_PRISM_REPLAN_COLD_SOURCE)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "ReplanSettings":
         env = os.environ if env is None else env
-        return cls(opts=ReplanOpts.from_env(env),
+        cold_source = (env.get(_ENV_REPLAN_COLD_SOURCE, "auto") or "auto").strip().lower()
+        if cold_source not in ("auto", "slab", "file"):
+            raise ValueError(f"{_ENV_REPLAN_COLD_SOURCE}={cold_source!r}: expected auto, slab or file")
+        return cls(opts=ReplanOpts.from_env(env), cold_source=cold_source,
                    strict=env.get(_ENV_REPLAN_STRICT, "0") == "1",
                    max_job_mb=float(env.get(_ENV_REPLAN_MAX_JOB_MB, "1024")),
                    layers_per_step=int(env.get(_ENV_REPLAN_LAYERS_PER_STEP, "6")),
