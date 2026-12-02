@@ -821,7 +821,9 @@ class PrismExecutor:
         was undefined, and with the watchdog a kt task may still be running and write into the
         staging buffers later. Continuing would serve wrong values, so the forward fails. Under
         SGLang a forward exception ends the scheduler process and the server shuts down (fail-stop);
-        restart it, or run with SGLANG_PRISM_FLAG_SYNC=0 to use the host-node path."""
+        restart it, or run with SGLANG_PRISM_FLAG_SYNC=0 to use the host-node path. In a server the
+        flag-sync monitor thread (runtime/flag_monitor.py) normally gets there first and shuts the server
+        down within ~0.2 s of the error; this check is the second line of defence."""
         self._cold.flag_check()
 
     def _cold_flag_submit(self, layer_idx: int, port: _PhasePorts, x: torch.Tensor,

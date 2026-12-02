@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from sglang.srt.layers.moe.prism.executor import PrismExecutor
+from sglang.srt.layers.moe.prism.runtime.flag_monitor import FlagSyncMonitor, classify
 
 
 # ── Fix 1: executor check at the first MoE layer of each eager forward ─────
@@ -96,3 +97,62 @@ def test_cold_backend_flag_check_message():
     with pytest.raises(RuntimeError, match=r"prism flag-sync.*\(1 error\(s\) so far\): site 2: bad alloc"):
         kt.flag_check()
     kt.flag_check()                          # error taken: next check passes
+
+
+# ── Fix 3: any coordinator error is fatal (monitor thread) ─────────────────
+
+class FakeCpuInfer:
+    def __init__(self):
+        self.errors, self.msg = 0, ""
+
+    def fail(self, msg):
+        self.errors += 1
+        self.msg = self.msg or msg
+
+    def flag_stats(self):
+        return (100, self.errors, 4)
+
+    def flag_take_error(self):
+        m, self.msg = self.msg, ""
+        return m
+
+
+def test_monitor_watchdog_release_triggers_shutdown():
+    ci, fired = FakeCpuInfer(), []
+    mon = FlagSyncMonitor(ci, poll_s=0.01, on_fatal=fired.append).start()
+    time.sleep(0.05)
+    assert not fired                         # normal operation: nothing
+    ci.fail("watchdog: doorbell 7 unanswered > timeout; done written to unblock the GPU")
+    t0 = time.monotonic()
+    while not fired and time.monotonic() - t0 < 2:
+        time.sleep(0.01)
+    mon.stop()
+    assert len(fired) == 1
+    assert "FATAL (watchdog release" in fired[0] and "doorbell 7" in fired[0]
+
+
+def test_monitor_task_error_is_fatal_and_baseline_respected():
+    ci, fired = FakeCpuInfer(), []
+    ci.errors = 2                            # errors from before the monitor started do not count
+    mon = FlagSyncMonitor(ci, on_fatal=fired.append)
+    assert not mon.poll_once() and not fired
+    ci.fail("site 4: std::bad_alloc")
+    assert mon.poll_once()
+    assert "FATAL (kt task error" in fired[0] and "site 4" in fired[0]
+    assert classify("watchdog: site 1 running > timeout") == "watchdog release"
+
+
+def test_monitor_poll_failure_does_not_fire():
+    class Broken(FakeCpuInfer):
+        calls = 0
+
+        def flag_stats(self):
+            Broken.calls += 1
+            if Broken.calls > 1:
+                raise RuntimeError("transient")
+            return (0, 0, 0)
+    fired = []
+    mon = FlagSyncMonitor(Broken(), poll_s=0.01, on_fatal=fired.append).start()
+    time.sleep(0.05)
+    mon.stop()
+    assert not fired
