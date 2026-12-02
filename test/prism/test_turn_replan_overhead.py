@@ -57,12 +57,13 @@ def test_opts_default_off_and_parse():
 
 
 def test_default_log_row_unchanged(tmp_path):
-    """With every control off the stats row has exactly the old keys."""
+    """With every control off the stats row has exactly the old keys (+ the cold source fields)."""
     rp, _, _ = base._replanner(tmp_path)
     row = rp.apply_job(rp.start_job(sync=True, prior_only=True))
     assert set(row) == {"seq", "tokens", "adds", "removes", "h2d_bytes", "resident_bytes", "pred_lat_us", "solve_s",
                         "stage_s", "apply_s", "apply_steps", "max_step_stall_s", "wait_s", "pending_bytes",
-                        "from_warm_store", "skips", "error", "t"}
+                        "from_warm_store", "cold_source", "cold_bytes", "from_cold_slab", "skips", "error", "t"}
+    assert row["cold_source"] == "file"          # no kt cold backend here: the checkpoint
 
 
 # ── evidence gate ──────────────────────────────────────────────────────────
