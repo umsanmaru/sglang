@@ -272,3 +272,30 @@ def test_turn_replan_migration_under_replay_flag_sync(tmp_path):
     tr._migrate(rp_f, (4,))
     compare(30)
     assert ex_f._cold.cpuinfer.flag_stats()[1] == 0
+
+
+def test_startup_probe_selects_flag_sync_on_a_capable_gpu():
+    """Start-up (flag_sync_setup.py) on a real GPU: the probe passes, the coordinator is restarted with the
+    chosen CPU, the monitor runs, and the chosen dispatch is flag_sync. (Written; needs a GPU to run.)"""
+    from types import SimpleNamespace
+
+    from kt_kernel import kt_kernel_ext
+
+    from sglang.srt.layers.moe.prism.cold_backend import KtColdBackend
+    from sglang.srt.layers.moe.prism.runtime.flag_sync_setup import setup_flag_sync
+
+    if not hasattr(kt_kernel_ext.CPUInfer, "flag_probe"):
+        pytest.skip("kt_kernel without the flag-sync probe")
+    cold = KtColdBackend.__new__(KtColdBackend)
+    cold.cpuinfer = kt_kernel_ext.CPUInfer(4)
+    cfg = SimpleNamespace(flag_sync_cpu=None, cpuinfer_threads=4, flag_sync_spin_us=20000,
+                          flag_sync_sleep_us=50)
+    st = setup_flag_sync(cold, cfg, torch.device("cuda"))
+    try:
+        assert st.dispatch == "flag_sync" and st.reason == ""
+        assert cold.flag_sync_on and st.monitor is not None
+        assert cold.cpuinfer.flag_stats()[1] == 0
+    finally:
+        if st.monitor is not None:
+            st.monitor.stop()
+        cold.flag_sync_stop()

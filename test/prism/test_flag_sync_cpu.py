@@ -318,3 +318,122 @@ def test_resolve_on_this_machine_never_raises(caplog):
     assert cpu == -1 or cpu in cc.read_topology().allowed
     assert cc.resolve_coord_cpu(-1, cpuinfer_threads=2) == -1
     assert cc.resolve_coord_cpu(0, cpuinfer_threads=2) == 0          # explicit wins (warned)
+
+
+# ── Fix 4: start-up probe and fallback to the host-node path ──────────────
+
+from sglang.srt.layers.moe.prism.runtime import flag_sync_setup as fss  # noqa: E402
+
+
+class ProbeCold:
+    """Fake KtColdBackend for setup_flag_sync: start/probe behaviour injected."""
+
+    def __init__(self, start_error=None, probe_result="", probe_error=None, restart_error=None):
+        self.start_error, self.probe_result = start_error, probe_result
+        self.probe_error, self.restart_error = probe_error, restart_error
+        self.on, self.starts, self.stops, self.probes = False, [], 0, 0
+        self.cpuinfer = object()
+
+    def flag_sync_start(self, cpu, spin, sleep):
+        err = self.start_error if not self.starts else self.restart_error
+        self.starts.append(cpu)
+        if err:
+            raise RuntimeError(err)
+        self.on = True
+
+    def flag_sync_probe(self, timeout_ms):
+        self.probes += 1
+        assert self.on
+        if self.probe_error:
+            raise RuntimeError(self.probe_error)
+        return self.probe_result
+
+    def flag_sync_stop(self):
+        self.stops += 1
+        self.on = False
+
+    @property
+    def flag_sync_on(self):
+        return self.on
+
+
+CFG = SimpleNamespace(flag_sync_cpu=None, cpuinfer_threads=45, flag_sync_spin_us=50000,
+                      flag_sync_sleep_us=50)
+
+
+def run_setup(cold, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(fss, "_warned", False)
+    calls = {"resolve": 0, "verify": 0, "monitor": 0}
+
+    def resolve(configured, **kw):
+        calls["resolve"] += 1
+        return 45
+
+    def verify(cpu, **kw):
+        calls["verify"] += 1
+
+    def monitor(ci):
+        calls["monitor"] += 1
+        return "monitor"
+    log = logging.getLogger("test_flag_setup")
+    with caplog.at_level(logging.INFO, logger="test_flag_setup"):
+        st = fss.setup_flag_sync(cold, CFG, None, log, resolve=resolve, verify=verify, monitor_factory=monitor)
+    return st, calls
+
+
+def test_probe_pass_selects_flag_sync(monkeypatch, caplog):
+    cold = ProbeCold()
+    st, calls = run_setup(cold, monkeypatch, caplog)
+    assert st.dispatch == "flag_sync" and st.coord_cpu == 45 and st.monitor == "monitor"
+    assert cold.starts == [-1, 45] and cold.stops == 1 and cold.on    # probed unpinned, restarted pinned
+    assert calls == {"resolve": 1, "verify": 1, "monitor": 1}
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("cold,why", [
+    (ProbeCold(start_error="flag_sync: libcuda stream memop entry points not found"), "entry points not found"),
+    (ProbeCold(start_error="SGLANG_PRISM_FLAG_SYNC=1 needs a kt_kernel built with flag-sync"), "kt_kernel built"),
+    (ProbeCold(probe_result="device attribute CU_DEVICE_ATTRIBUTE_CAN_USE_STREAM_MEM_OPS is 0 "
+                            "(stream memops not supported)"), "CAN_USE_STREAM_MEM_OPS is 0"),
+    (ProbeCold(probe_result="GPU round trip did not complete within 3000 ms"), "within 3000 ms"),
+    (ProbeCold(probe_result="flag_sync: cuStreamWriteValue32(done) failed, CUresult 801"), "CUresult 801"),
+    (ProbeCold(probe_error="boom"), "probe failed (boom)"),
+    (ProbeCold(restart_error="cuMemHostAlloc failed"), "could not restart"),
+], ids=["missing_symbols", "old_kt", "capability_absent", "timeout", "enqueue_error", "probe_raises",
+        "restart_fails"])
+def test_probe_failure_falls_back_to_host_nodes(cold, why, monkeypatch, caplog):
+    st, calls = run_setup(cold, monkeypatch, caplog)
+    assert st.dispatch == "host_nodes" and why in st.reason and st.monitor is None
+    assert not cold.on                                   # no spinning coordinator left behind
+    assert calls["monitor"] == 0
+    if not cold.restart_error:
+        assert calls["resolve"] == 0                     # no core is picked for a failed probe
+    warns = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warns) == 1
+    w = warns[0]
+    assert "flag-sync is NOT usable on this GPU/driver" in w and why in w
+    assert "host-node (cudaLaunchHostFunc) path" in w and "slower" in w and "Unset SGLANG_PRISM_FLAG_SYNC" in w
+
+
+def test_fallback_warning_once_per_process(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(fss, "_warned", False)
+    log = logging.getLogger("test_flag_setup_once")
+    with caplog.at_level(logging.WARNING, logger="test_flag_setup_once"):
+        for _ in range(3):
+            fss.setup_flag_sync(ProbeCold(probe_result="timeout"), CFG, None, log)
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+
+
+def test_cold_backend_probe_on_old_kt_build():
+    from sglang.srt.layers.moe.prism.cold_backend import KtColdBackend
+
+    kt = KtColdBackend.__new__(KtColdBackend)
+    kt.cpuinfer = SimpleNamespace()
+    assert "no flag-sync start-up probe" in kt.flag_sync_probe()
+    kt.flag_sync_stop()                                  # no-op without the method
+    kt.cpuinfer = SimpleNamespace(flag_probe=lambda ms: "" if ms == 3000 else "x")
+    assert kt.flag_sync_probe() == ""
