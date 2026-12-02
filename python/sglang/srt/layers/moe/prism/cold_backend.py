@@ -444,4 +444,15 @@ class KtColdBackend:
         """Raise if the coordinator hit a task error since the last check (its partial was undefined)."""
         err = self.cpuinfer.flag_take_error()
         if err:
-            raise RuntimeError(f"kt flag-sync coordinator error: {err}")
+            n = ""
+            stats = getattr(self.cpuinfer, "flag_stats", None)
+            if stats is not None:
+                try:
+                    n = f" ({int(stats()[1])} error(s) so far)"
+                except Exception:
+                    pass
+            raise RuntimeError(
+                f"prism flag-sync: the kt coordinator reported an error{n}: {err}. The CPU expert partials "
+                f"of at least one graph decode step were undefined, so output since the last check may be "
+                f"wrong; stopping instead of serving it. Restart the server (SGLANG_PRISM_FLAG_SYNC=0 uses "
+                f"the host-node path).")
