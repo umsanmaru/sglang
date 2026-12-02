@@ -29,6 +29,33 @@ it (thresholds 0 / mid / inf, prefill, graph replay, and a no-poison negative co
 no kt code change, no extra kernel argument.  Masks exist only at M == 1, which is also the only time
 the delta tier runs; prefill (M > 1, dense masks off) computes promoted rows in their static tier.
 
+The delta tier is dense, like the hot tier (with or without the threshold controller): a promoted row
+is computed at every decode step, also when its static tier's sparsity mask would have dropped it.  So
+promotion changes the computed set (more rows kept than the plan's mask), and the reference of the GPU
+tests is the static plan with those rows hot.
+
+Threshold controller (plan ``sparsity.controller``, thr_ctrl.py "With the turn re-plan")
+---------------------------------------------------------------------------------------
+Promoted rows are hot rows for the controller too: counted in neither kept nor total, so it sees the
+counts of the static plan in which they are hot, and holds the budget p on the remaining warm/cold rows
+(raising alpha there; p becomes unreachable, alpha -> alpha_max, once the host share of K is below p).
+With the controller on (register_layer gets the layer's LayerThresholdState):
+* Counting: the static tiers still scan (and count in total, never as kept) their poisoned rows, except
+  for an expert a static tier skips entirely (warm dummy id, kt expert mask).  After every placement
+  change the re-planner writes, per expert, the mask units of its promoted rows that a static tier still
+  scans into the controller's prom_units table, at the same consistency point as the skip masks; the
+  step kernel takes them off total for the routed experts.  The kt part assumes that kt builds no mask
+  (and counts nothing) for a masked expert on the decode path, as the kt build this stack pins does
+  (test_turn_replan_thr_ctrl_skip_gpu.py fails otherwise).
+* kt threshold floor: kt reads the controller's host tables, which the controller rewrites every window.
+  attach_replan makes every rewrite max(calib * alpha, THR_FLOOR), so the floor survives any alpha
+  (calib * alpha alone would put the zero slots back at 0, where kt keeps a poisoned pair: computed twice).
+  It is applied after the alpha scaling and to the host table only, because folding it into the
+  calibrated copy would also move the device table (GPU masks need no floor) and alpha < 1 would scale
+  the floor down to a subnormal square.
+* Warm decode tiers keep reading the live device table: the dummy expert id E uses the table's extra row
+  E (thr_ctrl.LayerThresholdState), not a private copy.
+
 Migration
 ---------
 The job (solve + diff + read of the added blocks from the checkpoint into pinned staging) runs on a CPU
@@ -110,8 +137,9 @@ PROJS = ("gate", "up", "down")
 BLK = 32
 CODE_ROWS = BLK // 2      # mxfp4 codes rows per block (two k per byte row)
 # kt threshold floor.  kt keeps a pair when max(e, 0) >= thr^2, so a NaN-poisoned pair (energy -> 0) is
-# skipped only if thr > 0; zero thresholds are raised to this at registration.  Its square, 1e-36, is still a
-# normal fp32, so only exact-zero energies are affected (see register_layer).
+# skipped only if thr > 0; zero thresholds are raised to this at registration (and, with the threshold
+# controller, at every rewrite of the tables).  Its square, 1e-36, is still a normal fp32, so only
+# exact-zero energies are affected (see register_layer).
 THR_FLOOR = 1e-18
 # Routing-frequency floor of the re-solve (about 1/32768, the same in scale() and solve()): an expert the
 # session has not routed keeps a small positive weight, so its regions' objective is scaled down, not to
@@ -147,7 +175,7 @@ class IncSolver:
         self.start = np.searchsorted(self.reg, np.arange(self.R))
         # Promoted rows stay in their static tier, masked (NaN score) but still scanned, unless the whole
         # region is hot -- then the expert leaves the warm path (dummy id; the kt expert mask would do the same
-        # for cold, but it is a no-op in the current kt build, see SGLANG_PRISM_REPLAN_KT_SKIP).  Masked rows
+        # for cold with SGLANG_PRISM_REPLAN_KT_SKIP=1, which kt honours on the decode path).  Masked rows
         # keep about scan_ns_per_kb ns per dense KB.  Charge it per config so that 90% -> 100% hot is worth
         # what it saves: lat += f_prior * SCAN * bytes(promoted rows), zero for an all-hot config.
         self.hh_base = None
@@ -536,6 +564,8 @@ class TurnReplanner:
         self._landing = None
         self._last_flip_ev = None
         self._warm_orig: dict = {}
+        # threshold controller (thr_ctrl.py, "With the turn re-plan"): per layer its prom_units table
+        self._prom_dev: dict = {}
         if self.opts.async_apply:
             try:
                 if not cuda:
@@ -561,7 +591,9 @@ class TurnReplanner:
                     budget_bytes / 1e9, self.cap["gate"], self.cap["up"], self.cap["down"], self.n0)
 
     # ── registration (load time) ──────────────────────────────────────────────
-    def register_layer(self, layer: int, tiers, cold_backend) -> None:
+    def register_layer(self, layer: int, tiers, cold_backend, thr_state=None) -> None:
+        """thr_state: the layer's thr_ctrl.LayerThresholdState when the threshold controller is on; see
+        "Threshold controller" above."""
         from sglang.srt.layers.moe.prism.plan import Proj, Tier
         from sglang.srt.layers.moe.prism.tiers import ResidentGateUp, ResidentTier
         from sglang.srt.layers.moe.prism.weights import TierShard
@@ -610,6 +642,20 @@ class TurnReplanner:
         import dataclasses
         from sglang.srt.layers.moe.prism.tiers import LayerTiers
 
+        spec_proj = {"gate_spec": Proj.GATE, "up_spec": Proj.UP, "spec": Proj.DOWN}
+
+        def ext_thr(name, v):
+            # The dummy id E reads threshold row E.  Without a controller a private copy with that row is
+            # fine (the table never changes); with one it must be the controller's live table, which has
+            # row E (thr_ctrl.LayerThresholdState) -- a copy would freeze the warm masks at calib * 1.
+            if thr_state is None:
+                return torch.cat([v.thr, v.thr[-1:]], 0)
+            live = thr_state.device_table(spec_proj[name])
+            if v.thr.data_ptr() != live.data_ptr():
+                raise RuntimeError(f"turn re-plan L{layer}: warm {spec_proj[name].value} masks do not read the "
+                                   f"threshold controller's live table")
+            return thr_state.device_table_ext(spec_proj[name])
+
         def ext(obj):
             kw = {}
             for f_ in dataclasses.fields(obj):
@@ -617,7 +663,7 @@ class TurnReplanner:
                 if f_.name in ("gate", "up", "shard"):
                     kw[f_.name] = dataclasses.replace(v, row_off=torch.cat([v.row_off, v.row_off[-1:]]))
                 elif f_.name in ("gate_spec", "up_spec", "spec") and v is not None:
-                    kw[f_.name] = dataclasses.replace(v, thr=torch.cat([v.thr, v.thr[-1:]], 0))
+                    kw[f_.name] = dataclasses.replace(v, thr=ext_thr(f_.name, v))
             return dataclasses.replace(obj, **kw)
         gu = dict(tiers.gateup); dn = dict(tiers.down)
         if Tier.WARM in gu:
@@ -644,8 +690,8 @@ class TurnReplanner:
             for tier in (1, 2):
                 self._block_rows(layer, p, tier)
         self._ktmask[layer] = None
-        # SGLANG_PRISM_REPLAN_KT_SKIP (default off): kt's per-expert mask has no effect on the MXFP4 tile cold
-        # class in the current kt build, so it would skip nothing; it stays off until kt honours the mask there.
+        # SGLANG_PRISM_REPLAN_KT_SKIP (default off): kt's per-expert mask takes a fully promoted expert off kt's
+        # decode path (no tiles, nothing counted; test_turn_replan_thr_ctrl_skip_gpu.py checks it).
         kt_skip = self._kt_decode_skip        # with PREFILL_VRAM the mask may exist for prefill only
         if (kt_skip or self.opts.prefill_vram) and cold_backend is not None and hasattr(cold_backend, "set_layer_gpu_experts_mask"):
             m = torch.zeros(self.E, dtype=torch.uint8, pin_memory=dev.type == "cuda")
@@ -672,6 +718,17 @@ class TurnReplanner:
             n = cold_backend.replan_thr_floor(layer, THR_FLOOR)
             if n:
                 logger.info("[prism] turn re-plan: L%d kt threshold floor applied to %d entries", layer, n)
+        if thr_state is not None:
+            if cold_backend is not None:
+                # kt must read the controller's host tables, and every controller rewrite of them must keep
+                # the floor: the step kernel writes max(calib * alpha, THR_FLOOR) (thr_ctrl.attach_replan).
+                kt_thr = cold_backend.live_thr_tables(layer)
+                host = thr_state.host_tables()
+                for p in PROJS:
+                    if kt_thr.get(p) is None or kt_thr[p].data_ptr() != host[pj[p]].data_ptr():
+                        raise RuntimeError(f"turn re-plan L{layer}: kt's {p} thresholds are not the threshold "
+                                           f"controller's live host table")
+            self._prom_dev[layer] = thr_state.attach_replan(THR_FLOOR if cold_backend is not None else 0.0)
         if self.opts.async_apply:
             # original warm score weights on the host: the async flip restores them without a D2H read
             for p in PROJS:
@@ -1397,6 +1454,7 @@ class TurnReplanner:
         # SGLANG_PRISM_REPLAN_WARM_SKIP=0: never take fully promoted experts off the warm/kt path (row-level
         # masking only; with KT_SKIP=0 and SCAN_NS_PER_KB=0 that is the original row-level re-plan).
         if not self.settings.warm_skip:
+            self._update_prom_units(l, None, None, None)
             return 0, 0, 0
         promoted = {}
         for p in PROJS:
@@ -1428,9 +1486,33 @@ class TurnReplanner:
             else:
                 self._ktmask[l].copy_(torch.as_tensor(fc.astype(np.uint8)))
         kt_on = self._ktmask.get(l) is not None and self._kt_decode_skip
+        self._update_prom_units(l, fgu, fdn, fc if kt_on else None)
         out = int(fgu.sum()), int(fdn.sum()), int(fc.sum()) if kt_on else 0    # host counts: no device read
         self.__dict__.setdefault("_skip_host", {})[l] = out
         return out
+
+    def _update_prom_units(self, l, fgu, fdn, fc) -> None:
+        """Threshold controller: per expert, the mask units (pairs, 16 per block) of its promoted rows that a
+        static tier still scans and counts in total -- not the rows of an expert that tier skips (fgu / fdn:
+        warm phase skip, fc: kt expert mask; None = nothing skipped).  The step kernel takes them off total,
+        so promoted rows count like hot rows.  Written at the same consistency point as the skip masks."""
+        pu = self._prom_dev.get(l)
+        if pu is None:
+            return
+        none = np.zeros(self.E, bool)
+        units = np.zeros((3, self.E), np.int64)
+        for pi, p in enumerate(PROJS):
+            fw = (fgu if p != "down" else fdn)
+            fw = none if fw is None else fw
+            fk = none if fc is None else fc
+            for e, b in self.arenas[l][p].content:
+                tier = int(self.base_tier[p][l, e, b])
+                if (tier == 1 and not fw[e]) or (tier == 2 and not fk[e]):
+                    units[pi, e] += BLK // 2
+        if self.opts.async_apply and pu.is_cuda:
+            pu.copy_(torch.as_tensor(units).pin_memory(), non_blocking=True)
+        else:
+            pu.copy_(torch.as_tensor(units))
 
     # ── prefill from VRAM (SGLANG_PRISM_REPLAN_PREFILL_VRAM) ────────────────────
     def prefill_set(self, l) -> np.ndarray:
@@ -1728,8 +1810,8 @@ class TurnReplanner:
             self._min_tokens_now = self.opts.min_decode_tokens
 
     def _skip_counts(self):
-        """Experts taken off the warm GEMV per phase; "kt" only with SGLANG_PRISM_REPLAN_KT_SKIP=1 (off, the kt
-        mask skips nothing in this kt build, so no count is reported)."""
+        """Experts taken off the warm GEMV per phase; "kt" (experts kt's decode mask skips) only with
+        SGLANG_PRISM_REPLAN_KT_SKIP=1."""
         if self.opts.async_apply:                  # host copies (a device read would wait for the decode stream)
             h = getattr(self, "_skip_host", {})
             out = {"warm_gu": sum(v[0] for v in h.values()), "warm_dn": sum(v[1] for v in h.values())}

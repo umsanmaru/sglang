@@ -35,6 +35,9 @@ def thr_ctrl_step(
     live_host: torch.Tensor,
     gpu_ctr: torch.Tensor,
     cpu_ctr: torch.Tensor,
+    prom_ctr: torch.Tensor,
+    prom_units: torch.Tensor,
+    ids: torch.Tensor,
     snap: torch.Tensor,
     tokens: torch.Tensor,
     alpha: torch.Tensor,
@@ -46,10 +49,15 @@ def thr_ctrl_step(
     alpha_max: float,
     targets: Sequence[float],
     units_per_token: Sequence[float],
+    host_floor: float = 0.0,
 ) -> None:
-    """Launches one controller step for one layer on the current stream (no host sync)."""
+    """Launches one controller step for one layer on the current stream (no host sync).
+
+    prom_units [3, E] int64 and ids (this step's routed expert ids, 1-D int32/int64) are optional
+    (empty tensors = off); host_floor > 0 makes the host table max(calib * alpha, host_floor)."""
     _jit_prism_thr_ctrl_module().thr_ctrl_step(
-        live_dev, calib_dev, live_host, gpu_ctr, cpu_ctr, snap, tokens, alpha, log, windows_host,
+        live_dev, calib_dev, live_host, gpu_ctr, cpu_ctr, prom_ctr, prom_units, ids,
+        snap, tokens, alpha, log, windows_host,
         int(window), float(mu), float(alpha_min), float(alpha_max),
-        *(float(t) for t in targets), *(float(u) for u in units_per_token),
+        *(float(t) for t in targets), *(float(u) for u in units_per_token), float(host_floor),
     )
