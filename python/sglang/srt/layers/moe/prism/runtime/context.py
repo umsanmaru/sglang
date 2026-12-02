@@ -89,6 +89,7 @@ class PrismRuntime:
         self._resources = None
         self._cold = None
         self._executor = None
+        self._flag_monitor = None
         self._pool = None
         self._pool_checked = False
         self._route_stats = None
@@ -189,6 +190,10 @@ class PrismRuntime:
                                    "0..%d: the coordinator will share a core with a kt worker",
                                    coord, cfg.cpuinfer_threads - 1)
                 cold.flag_sync_start(coord, cfg.flag_sync_spin_us, cfg.flag_sync_sleep_us)
+                # any coordinator error (watchdog release or kt task error) is fatal: flag_monitor.py
+                from sglang.srt.layers.moe.prism.runtime.flag_monitor import FlagSyncMonitor
+
+                self._flag_monitor = FlagSyncMonitor(cold.cpuinfer, log=logger).start()
                 logger.info("[prism] flag-sync on: coordinator cpu=%d spin=%dus sleep=%dus",
                             coord, cfg.flag_sync_spin_us, cfg.flag_sync_sleep_us)
             self._executor = PrismExecutor(

@@ -43,6 +43,10 @@ _ENV_COLD_ASYNC = "SGLANG_PRISM_COLD_ASYNC"
 _ENV_COLD_SPLIT = "SGLANG_PRISM_COLD_SPLIT"
 # Flag-sync (kt cpu_backend/flag_sync.h): in graph decode, replace the kt submit/sync host nodes with
 # stream write/wait memops and a busy-polling coordinator thread. 1 = on (default off).
+# Any coordinator error is fatal and shuts the server down (runtime/flag_monitor.py): a kt task exception,
+# or a kt watchdog release (KT_FLAG_TIMEOUT_MS, read by kt, default 10000 ms, 0 = off: a site running or
+# a doorbell unanswered longer than that gets `done` written by the watchdog so the GPU cannot hang; the
+# step's partial is then wrong and the stuck task keeps running, so the server stops instead of serving).
 _ENV_FLAG_SYNC = "SGLANG_PRISM_FLAG_SYNC"
 # CPU the coordinator is pinned to. Pick a core no kt worker uses (kt workers sit on cores
 # 0..SGLANG_PRISM_CPUINFER_THREADS-1) and whose sibling the server does not use. -1 = unpinned.
