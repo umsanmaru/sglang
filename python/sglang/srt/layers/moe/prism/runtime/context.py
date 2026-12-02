@@ -142,8 +142,9 @@ class PrismRuntime:
                                        nan_probe=self._bindings.config().mask_stats_nan_probe,
                                        thr_ctrl=self.thr_ctrl,
                                        surv_path=self._bindings.config().mask_stats_surv_path)
+            replan = self.turn_replan(device)
             route_stats = None
-            if self._bindings.config().route_stats_path:
+            if self._bindings.config().route_stats_path or replan is not None:
                 from sglang.srt.layers.moe.prism.route_stats import RouteRecorder
 
                 d = self.plan.dims
@@ -152,6 +153,11 @@ class PrismRuntime:
                     self._bindings.config().route_stats_path,
                     trace_tokens=self._bindings.config().route_stats_trace,
                     max_rows=max(self.max_tokens, 1) * d.top_k)
+            if replan is not None:
+                replan.recorder = route_stats
+                from sglang.srt.layers.moe.prism.turn_replan import install_decode_hook as _rp_hook
+
+                _rp_hook(replan)
             self._executor = PrismExecutor(
                 self.plan, self._resources,
                 self.cold() if (self.has_cold or
@@ -172,8 +178,34 @@ class PrismRuntime:
                 mask_stats=mask_stats,
                 thr_ctrl=self.thr_ctrl,
                 route_stats=route_stats,
+                turn_replan=replan,
             )
         return self._executor
+
+    def turn_replan(self, device):
+        """The per-turn row-level re-planner (turn_replan.py) or None (SGLANG_PRISM_REPLAN_GB unset)."""
+        cfg = self._bindings.config()
+        if cfg.replan_gb <= 0:
+            return None
+        if getattr(self, "_replan", None) is None:
+            from sglang.srt.layers.moe.prism.turn_replan import TurnReplanner
+
+            if self.fmt.name != "mxfp4":
+                raise NotImplementedError("turn re-plan supports the mxfp4 store only")
+            if not cfg.replan_asset or not cfg.replan_ckpt:
+                raise ValueError("SGLANG_PRISM_REPLAN_GB needs SGLANG_PRISM_REPLAN_ASSET and _CKPT")
+            d = self.plan.dims
+            self._replan = TurnReplanner(
+                cfg.replan_asset, cfg.replan_ckpt, device, budget_bytes=cfg.replan_gb * 2 ** 30,
+                num_layers=d.num_layers, num_experts=d.num_experts, top_k=d.top_k,
+                hidden=d.hidden_size, inter=d.intermediate_size, n0=cfg.replan_prior_tokens,
+                log_path=cfg.replan_log, fmt=self.fmt, enabled=True)
+            self._replan.turn_enabled = cfg.replan_turn
+            self._replan.max_jobs = cfg.replan_max_jobs
+            self._replan.dump_path = cfg.replan_dump
+            if self.has_cold:
+                self.cold().keep_replan_index = True
+        return self._replan
 
     def cold(self):
         if self._cold is None:
