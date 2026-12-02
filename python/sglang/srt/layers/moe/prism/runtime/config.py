@@ -48,8 +48,8 @@ _ENV_COLD_SPLIT = "SGLANG_PRISM_COLD_SPLIT"
 # a doorbell unanswered longer than that gets `done` written by the watchdog so the GPU cannot hang; the
 # step's partial is then wrong and the stuck task keeps running, so the server stops instead of serving).
 _ENV_FLAG_SYNC = "SGLANG_PRISM_FLAG_SYNC"
-# CPU the coordinator is pinned to. Pick a core no kt worker uses (kt workers sit on cores
-# 0..SGLANG_PRISM_CPUINFER_THREADS-1) and whose sibling the server does not use. -1 = unpinned.
+# CPU the coordinator is pinned to. Unset or "auto" = chosen at start-up (runtime/coord_cpu.py: not a
+# kt worker CPU, not a server CPU or its SMT sibling, idle now); N = pin to CPU N; -1 = unpinned.
 _ENV_FLAG_SYNC_CPU = "SGLANG_PRISM_FLAG_SYNC_CPU"
 # Busy-poll this long after the last doorbell, then poll with short sleeps (idle server = idle core).
 _ENV_FLAG_SYNC_SPIN_US = "SGLANG_PRISM_FLAG_SYNC_SPIN_US"
@@ -206,8 +206,12 @@ class PrismEnvConfig:
         return self.env.get(_ENV_FLAG_SYNC) == "1"
 
     @property
-    def flag_sync_cpu(self) -> int:
-        return int(self.env.get(_ENV_FLAG_SYNC_CPU, "-1"))
+    def flag_sync_cpu(self) -> int | None:
+        """None = choose automatically (unset, empty or "auto"); -1 = unpinned; N = CPU N."""
+        raw = self.env.get(_ENV_FLAG_SYNC_CPU, "").strip()
+        if raw.lower() in ("", "auto"):
+            return None
+        return int(raw)
 
     @property
     def flag_sync_spin_us(self) -> int:
