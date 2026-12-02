@@ -296,6 +296,36 @@ class KtColdBackend:
             return None, None
         return tbls[f"{proj.value}_wn_sq"], idx
 
+    def replan_cold_slabs(self, layer_idx: int, proj) -> Optional[dict]:
+        """turn_replan cold source (cold_slab_reader.py): where kt keeps this layer's packed cold weights of
+        `proj`, or None (layer not loaded, or no re-plan index kept).  {"layout": slab layout tag
+        (kernels.cold_slab_layout), "index": (row_off, k_index, real_rows) of the padded cold store,
+        "owner": the kt wrapper (keeps the slabs alive), "slabs": [{"node", "n_start", "n", "ptr", "bytes",
+        "expert_off", "k"}] one per NUMA node}.  n_start is the node's N shard start: the same table
+        _build_config gave kt for that node (kt node i = shard node i)."""
+        from sglang.srt.layers.moe.prism.kernels import cold_slab_layout
+
+        w = self._wrappers.get(layer_idx)
+        idx = getattr(self, "_replan_index", {}).get(layer_idx, {}).get(proj)
+        if w is None or idx is None:
+            return None
+        ref = next((self._plan.expert(layer_idx, e).proj(proj) for e in range(self._plan.dims.num_experts)
+                    if self._plan.expert(layer_idx, e).proj(proj).has_tier(Tier.COLD)), None)
+        if ref is None:
+            return None
+        offsets, rows = _shard_tables(ref.cold_shards, self._num_nodes, f"layer {layer_idx}.{proj.value}")
+        pi = {Proj.GATE: 0, Proj.UP: 1, Proj.DOWN: 2}[proj]
+        slabs = []
+        for v in w.cold_slab_views():
+            if int(v["proj"]) != pi:
+                continue
+            node = int(v["node"])
+            slabs.append({"node": node, "n_start": int(offsets[node]), "n": int(v["n"]), "ptr": int(v["ptr"]),
+                          "bytes": int(v["bytes"]), "expert_off": [int(o) for o in v["expert_off"]],
+                          "k": [int(k) for k in v["k"]], "shard_rows": int(rows[node])})
+        return {"layout": cold_slab_layout(self._plan.kernels.cpu_cold), "index": idx, "owner": w,
+                "slabs": slabs}
+
     def replan_thr_floor(self, layer_idx: int, eps: float) -> int:
         """turn_replan: raise zero thresholds of this layer's live kt curves to eps (in place).
         kt clamps a pair's energy at 0 (NaN -> 0) before `e >= thr^2`, so at thr == 0 nothing in

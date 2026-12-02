@@ -36,6 +36,10 @@ thread, started at the end of a prefill forward (the turn's prefill).  It is app
 decode CUDA-graph replay (never during prefill): stream sync, H2D of the added blocks, per-layer
 compaction of the delta arena (device-to-device), row_off / k_index rewrite, table poison / restore.
 All device buffers keep their addresses, so captured graphs stay valid.
+Where the added blocks come from: warm-tier blocks from the pinned warm store; cold-tier blocks from kt's
+in-memory cold slab (cold_slab_reader.py, exact bytes, no disk) when SGLANG_PRISM_REPLAN_COLD_SOURCE=auto|slab
+finds a known slab layout and the start-up self-check against the checkpoint passes, else from the
+checkpoint (BlockReader).  One INFO line at start-up names the source and why.
 
 Overhead controls (runtime/config.py, all default off = the behaviour above; see ReplanOpts)
 ------------------------------------------------------------------------------------------
@@ -399,6 +403,9 @@ class Job:
     error: Optional[str] = None
     gate: Optional[dict] = None                    # benefit gate decision (SGLANG_PRISM_REPLAN_GATE)
     skipped: bool = False                          # gated out: nothing to apply
+    cold_source: str = "file"                      # where cold-tier adds were read: slab | file
+    cold_bytes: int = 0                            # staged bytes of cold-tier adds (either source)
+    n_from_slab: int = 0                           # cold-tier adds read from kt's cold slab
     done: threading.Event = field(default_factory=threading.Event)
 
 
@@ -471,6 +478,19 @@ class TurnReplanner:
         self.log_path = log_path
         self.enabled = enabled
         self.reader = BlockReader(ckpt_dir) if ckpt_dir else None
+        # cold-tier source (SGLANG_PRISM_REPLAN_COLD_SOURCE): kt's slabs are registered per layer, the choice
+        # is made once every layer is registered (_select_cold_source); until then and on fallback: the file
+        self.cold_source = "file"
+        self.cold_source_reason: Optional[str] = None
+        self._cold_selected = False
+        self._cold_slab_error: Optional[str] = None
+        self.cold_reader = None
+        if settings.cold_source != "file":
+            from sglang.srt.layers.moe.prism.cold_slab_reader import ColdSlabReader
+
+            self.cold_reader = ColdSlabReader(
+                {"gate": inter, "up": inter, "down": hidden}, {"gate": hidden, "up": hidden, "down": inter},
+                num_experts)
         self.max_stage_blocks = int(max_stage_blocks)
         # per-(layer, proj) capacity: equal bytes per layer, split evenly over the three projections
         blk_bytes = {p: CODE_ROWS * self.N[p] + self.N[p] for p in PROJS}
@@ -605,6 +625,8 @@ class TurnReplanner:
                 tbl, idx = cold_backend.replan_handles(layer, pj[p])
                 ct[p], ci[p] = tbl, idx
         self.handles[layer] = _LayerHandles(wa, wi, ct, ci)
+        if cold_backend is not None:
+            self._register_cold_slabs(layer, cold_backend, pj)
         # whole-expert skip (decode): warm runners that accept a dummy expert id E with no rows,
         # per-phase skip vectors, and a kt expert mask (pinned u8 [E]; set = kt skips that expert)
         import dataclasses
@@ -677,6 +699,8 @@ class TurnReplanner:
             for p in PROJS:
                 if wa[p] is not None:
                     self._warm_orig[(layer, p)] = wa[p].detach().cpu().numpy().copy()
+        if len(self.arenas) >= self.L:
+            self._select_cold_source()           # every layer registered: slab or file (before any fill)
         if self.opts.fill_at_load and self.enabled and not self._initialized and len(self.arenas) >= self.L:
             # every layer is registered: do the prior-only fill now (load time) instead of on the first request
             logger.info("[prism] turn re-plan: load-time fill at registration of the last layer")
@@ -887,8 +911,9 @@ class TurnReplanner:
                     self.n_deferred += 1
                     logger.info("[prism] turn re-plan deferred: %d new decode tokens < %d", int(d_new), self._min_tokens_now)
                     return None
+        self._select_cold_source()
         self._seq += 1
-        job = Job(seq=self._seq, t_start=time.perf_counter())
+        job = Job(seq=self._seq, t_start=time.perf_counter(), cold_source=self.cold_source)
         if pc_cum is None:
             pc = np.zeros((self.L, self.E))
         else:
@@ -942,6 +967,9 @@ class TurnReplanner:
                     self._stage_torch(job)
                 job.stage_s = time.perf_counter() - t1
                 job.stage_mode = "light" if light else "torch"
+                job.cold_bytes = sum(
+                    int((self.base_tier[k[1]][k[0], [e for e, _, _ in v], [b for _, b, _ in v]] == 2).sum())
+                    * self.blk_bytes[k[1]] for k, v in job.adds.items() if v)
             except Exception as err:  # a re-plan fault must never take the server down
                 job.error = repr(err)
                 logger.exception("[prism] turn re-plan job %d failed", job.seq)
@@ -980,6 +1008,7 @@ class TurnReplanner:
                     job.staged[p][1][js] = ws[1].view(-1, 1, ws[1].shape[1])[bt]
                     job.n_from_warm += int(sel.sum())
                 lst = [t for t, s_ in zip(lst, sel) if not s_]
+            lst = self._stage_from_slab(job, l, p, lst)
             by_e = {}
             for e, b, j in lst:
                 by_e.setdefault(e, []).append((b, j))
@@ -1009,6 +1038,7 @@ class TurnReplanner:
                     dst_s[js] = wsc.reshape(-1, 1, wsc.shape[1])[blk]
                     job.n_from_warm += int(sel.sum())
                 lst = [t for t, s_ in zip(lst, sel) if not s_]
+            lst = self._stage_from_slab(job, l, p, lst)
             by_e = {}
             for e, b, j in lst:
                 by_e.setdefault(e, []).append((b, j))
@@ -1032,6 +1062,92 @@ class TurnReplanner:
                 else:
                     dst_c[js] = c
                     dst_s[js] = s
+
+    # ── cold source (SGLANG_PRISM_REPLAN_COLD_SOURCE; cold_slab_reader.py) ─────────
+    def _register_cold_slabs(self, layer, cold_backend, pj) -> None:
+        """Register this layer's kt cold slabs with the slab reader; the first failure is kept as the reason
+        the slab source cannot be used (decided in _select_cold_source)."""
+        if self.cold_reader is None or self._cold_slab_error is not None:
+            return
+        from sglang.srt.layers.moe.prism.cold_slab_reader import SlabUnavailable
+
+        get = getattr(cold_backend, "replan_cold_slabs", None)
+        try:
+            if get is None:
+                raise SlabUnavailable("the cold backend exposes no slabs (replan_cold_slabs)")
+            for p in PROJS:
+                self.cold_reader.add(layer, p, get(layer, pj[p]))
+        except Exception as err:   # SlabUnavailable, or a kt binding without the expected descriptors
+            self._cold_slab_error = str(err) if isinstance(err, SlabUnavailable) else repr(err)
+
+    def _select_cold_source(self) -> None:
+        """Once, after every layer registered: kt's cold slab if usable and a bounded self-check (a few
+        blocks per layer-proj, slab bytes vs the checkpoint reader) passes, else the checkpoint.  One INFO
+        line.  COLD_SOURCE=slab: start-up fails instead of falling back.  A self-check mismatch logs an ERROR
+        (and is a strict-mode failure)."""
+        if self._cold_selected:
+            return
+        self._cold_selected = True
+        from sglang.srt.layers.moe.prism import cold_slab_reader as csr
+
+        want, cr, why, note = self.settings.cold_source, self.cold_reader, None, ""
+        keys = [] if cr is None else [(l, p) for l in sorted(self.arenas) for p in PROJS if cr.covers(l, p)]
+        if want == "file":
+            why = "SGLANG_PRISM_REPLAN_COLD_SOURCE=file"
+        elif self._cold_slab_error is not None:
+            why = self._cold_slab_error
+        elif not keys:
+            why = "no layer has a kt cold slab"
+        elif self.reader is None:
+            note = "; start-up self-check skipped (no checkpoint reader)"
+        else:
+            t0 = time.perf_counter()
+            samples = csr.check_samples(cr, sorted(self.arenas), PROJS)
+            try:
+                bad = csr.compare(cr, self.reader, samples)
+            except Exception as err:      # e.g. a checkpoint read error: cannot verify
+                bad = [(None, repr(err))]
+            if bad:
+                why = (f"start-up self-check: slab bytes != checkpoint for {len(bad)} of {len(samples)} samples "
+                       f"(first: {bad[0]}); kt's cold layout may have changed")
+                logger.error("[prism] turn re-plan cold slab %s", why)
+                if self.strict and want != "slab":
+                    self._stop(f"turn re-plan failure in strict mode: cold slab {why}")
+            else:
+                nblk = sum(len(s[3]) for s in samples)
+                note = (f"; self-check {nblk} blocks over {len(samples)} layer-projs bit-exact in "
+                        f"{time.perf_counter() - t0:.2f} s")
+        if why is None:
+            l0, p0 = keys[0]
+            self.cold_source = "slab"
+            self.cold_source_reason = f"kt cold slab, nodes (node, n_start, n) {cr.node_layout(l0, p0)}{note}"
+            logger.info("[prism] turn re-plan cold source: %s", self.cold_source_reason)
+            return
+        if want == "slab":
+            raise RuntimeError(f"[prism] SGLANG_PRISM_REPLAN_COLD_SOURCE=slab but kt's cold slab cannot be used: {why}")
+        self.cold_source, self.cold_source_reason, self.cold_reader = "file", why, None
+        logger.info("[prism] turn re-plan cold source: checkpoint (%s)", why)
+
+    def _stage_from_slab(self, job, l, p, lst):
+        """Cold-tier adds of (l, p) that kt's slab holds -> job staging (numpy gather, one call per expert);
+        returns the other adds.  The staging thread and kt both only read the slab."""
+        cr = self.cold_reader
+        if cr is None or self.cold_source != "slab" or not lst or not cr.covers(l, p):
+            return lst
+        arr = np.array(lst, np.int64)
+        sel = (self.base_tier[p][l, arr[:, 0], arr[:, 1]] == 2) & (cr.cols(l, p)[arr[:, 0], arr[:, 1]] >= 0)
+        if not sel.any():
+            return lst
+        dst_c, dst_s = job.staged[p][0].numpy(), job.staged[p][1].numpy()
+        sub = arr[sel]
+        sub = sub[np.argsort(sub[:, 0], kind="stable")]
+        starts = np.flatnonzero(np.r_[True, sub[1:, 0] != sub[:-1, 0]])
+        for a, b in zip(starts, np.r_[starts[1:], len(sub)]):
+            while self._in_prefill:          # a memory read, but still: leave the prefill its bandwidth
+                time.sleep(0.002)
+            cr.gather(l, int(sub[a, 0]), p, sub[a:b, 1], dst_c, dst_s, sub[a:b, 2])
+        job.n_from_slab += int(len(sub))
+        return [t for t, s_ in zip(lst, sel) if not s_]
 
     # ── static-tier row maps (built once per layer) ────────────────────────────
     def _block_rows(self, l, p, tier):
@@ -1553,7 +1669,8 @@ class TurnReplanner:
                "solve_s": round(job.solve_s, 4), "stage_s": round(job.stage_s, 3),
                "apply_s": round(job.apply_s, 4), "apply_steps": job.steps, "max_step_stall_s": round(job.max_step_s, 4),
                "wait_s": round(time.perf_counter() - job.t_start, 2), "pending_bytes": job.pending_bytes,
-               "from_warm_store": job.n_from_warm, "skips": self._skip_counts(),
+               "from_warm_store": job.n_from_warm, "cold_source": job.cold_source, "cold_bytes": job.cold_bytes,
+               "from_cold_slab": job.n_from_slab, "skips": self._skip_counts(),
                "error": job.error, "t": time.time()}
         if self.opts != ReplanOpts():                # new fields only when an overhead control is on
             row.update(mode=mode, stage_mode=getattr(job, "stage_mode", None), gate=job.gate,
@@ -1713,7 +1830,8 @@ class TurnReplanner:
                 "jobs_applied": self.jobs_applied, "jobs_gated": self.jobs_gated,
                 "jobs_deferred": self.n_deferred, "jobs_failed": self.jobs_failed, "last_error": self.last_error,
                 "async_apply": bool(self.opts.async_apply), "async_fallback": self.async_fallback,
-                "kt_skip": bool(self._kt_decode_skip)}
+                "kt_skip": bool(self._kt_decode_skip), "cold_source": self.cold_source,
+                "cold_source_reason": self.cold_source_reason}
 
     def _after_job(self, job) -> None:
         """SGLANG_PRISM_REPLAN_BACKOFF: after a gated-out job the next solve waits for EMA(decode tokens
