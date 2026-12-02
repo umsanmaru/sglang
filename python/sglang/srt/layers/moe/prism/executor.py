@@ -628,14 +628,24 @@ class PrismExecutor:
         if self._replan is not None and flow.masking:
             # decode: experts whose warm rows are all in the delta tier skip the warm GEMV (dummy id)
             tiers, warm_ids_gu, warm_ids_dn = self._replan.decode_tiers(layer_idx, tiers, topk_ids)
+        # prefill from VRAM (SGLANG_PRISM_REPLAN_PREFILL_VRAM, default off -> None): fully promoted experts run on
+        # the delta tier; warm / cold GPU view get a grouping without them, kt skips them (mask set here)
+        pv = (self._replan.prefill_plan(layer_idx, topk_ids, flow)
+              if self._replan is not None and not flow.masking and flow.grouping is not None else None)
         # ── Phase 1: gateup ──────────────────────────────────────────────
         self._observe(layer_idx, GATEUP, hidden, topk_ids, flow)
         pending = self._cpu_partials_begin(layer_idx, GATEUP, hidden, topk_ids, flow)
         gu_parts = self._run_gateup(
             tiers, hidden, topk_ids, flow.topk_w32, flow.m, flow.k, inter,
             flow.masking, grouping=flow.grouping, cold_gpu=flow.cold_on_gpu,
-            cold_grouping=flow.cold_grouping_gateup, cold_partial=flow.hybrid,
-            skip_warm=flow.skip_gpu_warm, warm_ids=warm_ids_gu)
+            cold_grouping=(pv["cold_g"] if pv is not None and pv["cold_g"] is not None else flow.cold_grouping_gateup),
+            cold_partial=flow.hybrid or (pv is not None and pv["cold_g"] is not None),
+            skip_warm=flow.skip_gpu_warm, warm_ids=warm_ids_gu,
+            warm_grouping=pv["warm_g"] if pv is not None else None)
+        if pv is not None:
+            with _nvtx("replan.pf.gu"):
+                gu_parts.append(self._replan.run_gateup_prefill(layer_idx, hidden, topk_ids, flow.topk_w32,
+                                                                flow.m, flow.k, inter, pv["delta_g"]))
         replan_on = self._replan is not None and flow.masking
         if replan_on:
             with _nvtx("replan.gu"):
@@ -657,8 +667,15 @@ class PrismExecutor:
         down_parts = self._run_down(
             tiers, act, topk_ids, flow.topk_w32, flow.m, flow.k, inter, h,
             flow.masking, grouping=flow.grouping, cold_gpu=flow.cold_on_gpu,
-            cold_grouping=flow.cold_grouping_down, cold_partial=flow.hybrid,
-            skip_warm=flow.skip_gpu_warm, warm_ids=warm_ids_dn)
+            cold_grouping=(pv["cold_g"] if pv is not None and pv["cold_g"] is not None else flow.cold_grouping_down),
+            cold_partial=flow.hybrid or (pv is not None and pv["cold_g"] is not None),
+            skip_warm=flow.skip_gpu_warm, warm_ids=warm_ids_dn,
+            warm_grouping=pv["warm_g"] if pv is not None else None)
+        if pv is not None:
+            with _nvtx("replan.pf.dn"):
+                down_parts.append(self._replan.run_down_prefill(layer_idx, act.reshape(flow.m * flow.k, inter),
+                                                                topk_ids, flow.topk_w32, flow.m, flow.k, h,
+                                                                pv["delta_g"]))
         if replan_on:
             with _nvtx("replan.dn"):
                 down_parts.append(self._replan.run_down(layer_idx, act.reshape(flow.m * flow.k, inter),
@@ -1014,7 +1031,7 @@ class PrismExecutor:
     def _run_gateup(self, tiers, hidden, topk_ids, topk_weights, m, k, inter,
                     masking, grouping=None, cold_gpu: bool = False,
                     cold_grouping=None, cold_partial: bool = False,
-                    skip_warm: bool = False, warm_ids=None) -> list:
+                    skip_warm: bool = False, warm_ids=None, warm_grouping=None) -> list:
         """티어별로 [M, k, 2·inter] partial 하나. gate가 앞 절반, up이 뒤 절반.
 
         티어마다 버퍼가 따로인 이유: 셋 다 **같은 열**에 쓰므로(계약 ②의
@@ -1034,14 +1051,17 @@ class PrismExecutor:
             # 두 절반을 다 덮는 구현이면 empty로 족하다 (계약 ② overwrite). hybrid의
             # cold GPU는 자기 expert 행만 쓰므로 나머지 행이 0이어야 한다.
             is_cold = tier is Tier.COLD
-            alloc = torch.zeros if (not gu.writes_all or (is_cold and cold_partial)) else torch.empty
+            # warm_grouping (re-plan prefill from VRAM): some experts get no tiles -> their rows must read 0
+            warm_sub = warm_grouping is not None and tier is Tier.WARM
+            alloc = torch.zeros if (not gu.writes_all or (is_cold and cold_partial) or warm_sub) else torch.empty
             buf = alloc(m, k, 2 * inter, dtype=torch.bfloat16, device=hidden.device)
             ctx = torch.cuda.stream(ws) if (ws is not None and self._on_side(tier)) \
                 else nullcontext()
             with ctx, _nvtx(f"{tier.value}.gu"):
                 gu.run(hidden, warm_ids if (warm_ids is not None and tier is Tier.WARM) else topk_ids,
                        topk_weights, buf, inter, masking=masking,
-                       grouping=(cold_grouping if is_cold and cold_grouping is not None else grouping))
+                       grouping=(cold_grouping if is_cold and cold_grouping is not None
+                                 else warm_grouping if warm_sub else grouping))
             parts.append(buf)
         self._join(ws)
         return parts
@@ -1049,7 +1069,7 @@ class PrismExecutor:
     def _run_down(self, tiers, act, topk_ids, topk_weights, m, k, inter, h,
                   masking, grouping=None, cold_gpu: bool = False,
                   cold_grouping=None, cold_partial: bool = False,
-                  skip_warm: bool = False, warm_ids=None) -> list:
+                  skip_warm: bool = False, warm_ids=None, warm_grouping=None) -> list:
         """act는 expert별 값이라 행이 pair (m, j)다 — x_row_is_pair=True."""
         act2d = act.reshape(m * k, inter)
         ws = self._warm_stream(grouping)
@@ -1059,7 +1079,8 @@ class PrismExecutor:
             if td is None or (skip_warm and tier is Tier.WARM):
                 continue
             is_cold = tier is Tier.COLD
-            alloc = torch.zeros if (is_cold and cold_partial) else torch.empty
+            warm_sub = warm_grouping is not None and tier is Tier.WARM
+            alloc = torch.zeros if ((is_cold and cold_partial) or warm_sub) else torch.empty
             buf = alloc(m, k, h, dtype=torch.bfloat16, device=act.device)
             ctx = torch.cuda.stream(ws) if (ws is not None and self._on_side(tier)) \
                 else nullcontext()
@@ -1067,7 +1088,8 @@ class PrismExecutor:
                 td.run(act2d, warm_ids if (warm_ids is not None and tier is Tier.WARM) else topk_ids,
                        topk_weights, buf, 0, x_row_is_pair=True,
                        masking=masking,
-                       grouping=(cold_grouping if is_cold and cold_grouping is not None else grouping))
+                       grouping=(cold_grouping if is_cold and cold_grouping is not None
+                                 else warm_grouping if warm_sub else grouping))
             parts.append(buf)
         self._join(ws)
         return parts
