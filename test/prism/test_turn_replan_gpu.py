@@ -142,11 +142,14 @@ def _asset(tmp_path, n_layers=1):
 
 def _replanner(tmp_path, ex, w, layers=(0,)):
     from sglang.srt.layers.moe.prism.formats import MXFP4
+    from sglang.srt.layers.moe.prism.runtime.config import PrismEnvConfig
     from sglang.srt.layers.moe.prism.turn_replan import TurnReplanner
 
     nl = len(layers)
+    # the tests select knobs with monkeypatch.setenv; parsed here as the runtime does (runtime/config.py)
     rp = TurnReplanner(_asset(tmp_path, nl), None, "cuda", budget_bytes=nl * 64 * 3 * (16 * 512 + 512), num_layers=nl,
-                       num_experts=E, top_k=TOPK, hidden=H, inter=I, fmt=MXFP4)
+                       num_experts=E, top_k=TOPK, hidden=H, inter=I, fmt=MXFP4,
+                       settings=PrismEnvConfig().replan_settings())
     rp.reader = _Reader(w)
     for l in layers:
         rp.register_layer(l, ex._tiers[l], ex._cold)

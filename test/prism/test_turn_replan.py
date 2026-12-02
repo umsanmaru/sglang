@@ -83,11 +83,16 @@ def _store_index(l, tier_code, base):
     return out
 
 
-def _replanner(tmp_path, gb_frac=0.5):
+def settings(**env):
+    """ReplanSettings from SGLANG_PRISM_REPLAN_<key>=<value> pairs, parsed by runtime/config.py."""
+    return PrismEnvConfig({f"SGLANG_PRISM_REPLAN_{k}": str(v) for k, v in env.items()}).replan_settings()
+
+
+def _replanner(tmp_path, gb_frac=0.5, settings=None):
     path, f_old = _asset(tmp_path)
     blk_bytes = sum(tr.CODE_ROWS * N[p] + N[p] for p in P)
     rp = tr.TurnReplanner(path, None, "cpu", budget_bytes=gb_frac * L * 3 * blk_bytes, num_layers=L,
-                          num_experts=E, top_k=TOPK, hidden=H, inter=I, n0=64)
+                          num_experts=E, top_k=TOPK, hidden=H, inter=I, n0=64, settings=settings)
     rp.reader = FakeReader()
     base = rp.base_tier
     tables = {}

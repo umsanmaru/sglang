@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Optional
 
 _ENV_PLAN = "SGLANG_PRISM_PLAN"
 _ENV_MAX_TOKENS = "SGLANG_PRISM_MAX_TOKENS"
@@ -80,7 +82,7 @@ _ENV_MASK_STATS_SURV = "SGLANG_PRISM_MASK_STATS_SURV"
 # unset/0 = off. Needs SGLANG_PRISM_POOL_ASSET (f_prior/live_bytes [L,E] .pt).
 _ENV_POOL_GB = "SGLANG_PRISM_POOL_GB"
 _ENV_POOL_ASSET = "SGLANG_PRISM_POOL_ASSET"
-# 1 (default) = re-plan at every turn boundary; 0 = keep the load-time (wiki-prior) pool.
+# 1 (default) = re-plan at every turn boundary; 0 = keep the load-time (calibration-prior) pool.
 _ENV_POOL_REPLAN = "SGLANG_PRISM_POOL_REPLAN"
 # HF checkpoint dir the migration reads experts from (safetensors + index json).
 _ENV_POOL_CKPT = "SGLANG_PRISM_POOL_CKPT"
@@ -89,17 +91,170 @@ _ENV_POOL_PRIOR_TOKENS = "SGLANG_PRISM_POOL_PRIOR_TOKENS"
 _ENV_POOL_LOG = "SGLANG_PRISM_POOL_LOG"
 # Per-turn row-level re-plan (turn_replan.py). GB of VRAM for the delta tier; unset/0 = off.
 _ENV_REPLAN_GB = "SGLANG_PRISM_REPLAN_GB"
-# npz from build_replan_asset.py (v4 Pareto sets, wiki prior, block order, base tiers). Required.
+# npz from build_replan_asset.py (v4 Pareto sets, calibration prior, block order, base tiers). Required.
 _ENV_REPLAN_ASSET = "SGLANG_PRISM_REPLAN_ASSET"
 # HF checkpoint dir the migration reads blocks from. Required.
 _ENV_REPLAN_CKPT = "SGLANG_PRISM_REPLAN_CKPT"
-# 0 = keep the load-time (wiki prior) delta content, no per-turn solve (static control).
+# 0 = keep the load-time (calibration prior) delta content, no per-turn solve (static control).
 _ENV_REPLAN_TURN = "SGLANG_PRISM_REPLAN_TURN"
+# Weight of the calibration prior in the session routing estimate, in tokens (n0, default 512).
 _ENV_REPLAN_PRIOR_TOKENS = "SGLANG_PRISM_REPLAN_PRIOR_TOKENS"
+# JSONL path: one stats row per applied job (unset = log line only).
 _ENV_REPLAN_LOG = "SGLANG_PRISM_REPLAN_LOG"
 # Tests: stop re-planning after N jobs (the load-time fill is job 1); dump the delta placement (JSON) after each apply.
 _ENV_REPLAN_MAX_JOBS = "SGLANG_PRISM_REPLAN_MAX_JOBS"
 _ENV_REPLAN_DUMP = "SGLANG_PRISM_REPLAN_DUMP"
+# Every other turn re-plan setting below is read once, by PrismEnvConfig.replan_settings(), when the
+# re-planner is built; turn_replan.py itself reads no environment.
+# 1 = any re-plan failure (failed job, hook exception, failed load-time fill, async-apply fallback) stops the
+# server through runtime/flag_monitor.terminate_server. Default 0: log one WARNING, keep serving (re-plan off
+# after a hook failure; a failed job only drops that job). Benchmarks set 1. A failure inside an apply is
+# fatal in both modes (the placement would be inconsistent).
+_ENV_REPLAN_STRICT = "SGLANG_PRISM_REPLAN_STRICT"
+# MB of host-to-device copy one per-turn job may move (default 1024); the load-time fill is unbounded.
+_ENV_REPLAN_MAX_JOB_MB = "SGLANG_PRISM_REPLAN_MAX_JOB_MB"
+# Default (sync) apply: layers switched per decode step, bounding the per-step stall (default 6; 0 = all).
+_ENV_REPLAN_LAYERS_PER_STEP = "SGLANG_PRISM_REPLAN_LAYERS_PER_STEP"
+# Weight of one prefill token relative to one decode token in the session routing estimate (default 1.0).
+_ENV_REPLAN_W_PREFILL = "SGLANG_PRISM_REPLAN_W_PREFILL"
+# 1 = take an expert whose cold rows are all in the delta tier off kt in decode via kt's per-expert mask.
+# Default 0: in the current kt build that mask has no effect on the MXFP4 tile cold class (kt partials are
+# identical with the mask all 0 and all 1), so it skips nothing and a "kt" skip count would be misleading.
+# Enabling it needs kt to honour the per-expert mask in the MXFP4 tile cold kernel (decode, M = 1).
+_ENV_REPLAN_KT_SKIP = "SGLANG_PRISM_REPLAN_KT_SKIP"
+# 1 (default) = an expert whose warm rows of a phase are all in the delta tier gets the empty dummy id in
+# that phase's warm GEMV; 0 = it stays on the warm path with its promoted rows masked.
+_ENV_REPLAN_WARM_SKIP = "SGLANG_PRISM_REPLAN_WARM_SKIP"
+# Planner scan cost of a promoted row that its static tier still scans (masked by a NaN score), in ns per KB
+# of the row's dense MXFP4 bytes (default 2.0). The default is one machine's measurement, taken with a
+# fixed-cost decode microbenchmark: the time masked rows still cost in the static-tier GEMV, divided by
+# their dense bytes. It depends on the GPU and the kernel build; re-measure before relying on it elsewhere.
+_ENV_REPLAN_SCAN_NS_PER_KB = "SGLANG_PRISM_REPLAN_SCAN_NS_PER_KB"
+# Tests only: 1 = do not poison the static rows of promoted blocks (negative control: rows run twice).
+_ENV_REPLAN_DEBUG_NOPOISON = "SGLANG_PRISM_REPLAN_DEBUG_NOPOISON"
+# Overhead controls (ReplanOpts below; all default off = the original behaviour):
+# 1 = the staging thread reads with pread + numpy into one pinned buffer (no torch CPU kernels).
+_ENV_REPLAN_STAGE_LIGHT = "SGLANG_PRISM_REPLAN_STAGE_LIGHT"
+# CPU list ("a-b,c") the staging thread is pinned to; unset = inherit.
+_ENV_REPLAN_STAGE_CPUS = "SGLANG_PRISM_REPLAN_STAGE_CPUS"
+# nice value of the staging thread (default 0).
+_ENV_REPLAN_STAGE_NICE = "SGLANG_PRISM_REPLAN_STAGE_NICE"
+# No job while fewer than N decode tokens arrived since the last one (default 0 = always solve).
+_ENV_REPLAN_MIN_DECODE_TOKENS = "SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS"
+# 1 = the prior-only fill runs when the last layer registers (default: at the first prefill).
+_ENV_REPLAN_FILL_AT_LOAD = "SGLANG_PRISM_REPLAN_FILL_AT_LOAD"
+# 1 = build a layer's new content on a side stream and switch it at the next step boundary.
+_ENV_REPLAN_ASYNC_APPLY = "SGLANG_PRISM_REPLAN_ASYNC_APPLY"
+# off | skip | shrink: run a job (or its regions) only if the predicted gain covers the apply cost.
+_ENV_REPLAN_GATE = "SGLANG_PRISM_REPLAN_GATE"
+# "fix_s,per_gb" apply cost model of the gate (default: APPLY_COST_SYNC / APPLY_COST_ASYNC below).
+_ENV_REPLAN_APPLY_COST = "SGLANG_PRISM_REPLAN_APPLY_COST"
+# session | next: decode tokens a job's placement is expected to serve (gate horizon).
+_ENV_REPLAN_GATE_HORIZON = "SGLANG_PRISM_REPLAN_GATE_HORIZON"
+# Initial value of the decode-tokens-between-jobs EMA (default 200, see ReplanOpts.horizon_init).
+_ENV_REPLAN_GATE_HORIZON_INIT = "SGLANG_PRISM_REPLAN_GATE_HORIZON_INIT"
+# 1 = after a gated-out job the next solve waits for EMA x 2^k new decode tokens.
+_ENV_REPLAN_BACKOFF = "SGLANG_PRISM_REPLAN_BACKOFF"
+# 1 = prefill computes experts whose host rows are all in the delta tier from VRAM.
+_ENV_REPLAN_PREFILL_VRAM = "SGLANG_PRISM_REPLAN_PREFILL_VRAM"
+
+# Measured apply cost of the benefit gate, (fixed s per job, s per GB of host-to-device copy).
+# Sync apply: a least-squares fit of apply time on H2D bytes over 137 jobs of a multi-turn agent-session
+# replay gives 0.40 s + 0.22 s/GB; regressing decode time on apply steps puts the real decode cost 15%
+# higher (79 ms per apply step vs 69 ms of logged apply time), hence 0.46 + 0.25.
+APPLY_COST_SYNC = (0.46, 0.25)
+# Async apply: not measured yet. Estimate: ~43 layer switches x ~1 ms of host work, plus the H2D sharing
+# PCIe with the decode's warm reads (~1 GB at ~25 GB/s, rounded to 0.05 s/GB).
+APPLY_COST_ASYNC = (0.05, 0.05)
+
+
+def parse_cpus(spec: str | None):
+    """'92-93,95' -> {92, 93, 95}; empty / None -> None."""
+    if not spec:
+        return None
+    out = set()
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-", 1)
+            out.update(range(int(a), int(b) + 1))
+        else:
+            out.add(int(part))
+    return out or None
+
+
+@dataclass
+class ReplanOpts:
+    """Overhead controls of the turn re-plan (turn_replan.py docstring).  Every default keeps the original
+    behaviour; the stats row gains extra fields only when one differs from its default."""
+    stage_light: bool = False
+    stage_cpus: Optional[set] = None
+    stage_nice: int = 0
+    min_decode_tokens: int = 0
+    fill_at_load: bool = False
+    async_apply: bool = False
+    gate: str = "off"                      # off | skip | shrink
+    apply_cost: tuple = APPLY_COST_SYNC
+    horizon: str = "session"               # session: max(EMA tokens between jobs, decode tokens so far) | next
+    # decode tokens between jobs before the first measurement: mean of the replay logs behind
+    # APPLY_COST_SYNC (~6800 decode tokens over 34 jobs)
+    horizon_init: float = 200.0
+    backoff: bool = False
+    prefill_vram: bool = False             # prefill reads fully promoted experts from the delta tier
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "ReplanOpts":
+        env = os.environ if env is None else env
+        g = lambda k, d="": env.get(k, d)
+        async_apply = g(_ENV_REPLAN_ASYNC_APPLY, "0") == "1"
+        cost = g(_ENV_REPLAN_APPLY_COST)
+        if cost:
+            fix, per_gb = (float(x) for x in cost.split(","))
+        else:
+            fix, per_gb = APPLY_COST_ASYNC if async_apply else APPLY_COST_SYNC
+        gate = g(_ENV_REPLAN_GATE, "off") or "off"
+        if gate not in ("off", "skip", "shrink"):
+            raise ValueError(f"{_ENV_REPLAN_GATE}={gate!r}: expected off, skip or shrink")
+        horizon = g(_ENV_REPLAN_GATE_HORIZON, "session") or "session"
+        if horizon not in ("session", "next"):
+            raise ValueError(f"{_ENV_REPLAN_GATE_HORIZON}={horizon!r}: expected session or next")
+        return cls(stage_light=g(_ENV_REPLAN_STAGE_LIGHT, "0") == "1", stage_cpus=parse_cpus(g(_ENV_REPLAN_STAGE_CPUS)),
+                   stage_nice=int(g(_ENV_REPLAN_STAGE_NICE, "0") or 0),
+                   min_decode_tokens=int(g(_ENV_REPLAN_MIN_DECODE_TOKENS, "0") or 0),
+                   fill_at_load=g(_ENV_REPLAN_FILL_AT_LOAD, "0") == "1", async_apply=async_apply, gate=gate,
+                   apply_cost=(fix, per_gb), horizon=horizon,
+                   horizon_init=float(g(_ENV_REPLAN_GATE_HORIZON_INIT, "200") or 200),
+                   backoff=g(_ENV_REPLAN_BACKOFF, "0") == "1",
+                   prefill_vram=g(_ENV_REPLAN_PREFILL_VRAM, "0") == "1")
+
+
+@dataclass
+class ReplanSettings:
+    """Every turn re-plan knob, passed into TurnReplanner / IncSolver as arguments (the env names are above)."""
+    opts: ReplanOpts = field(default_factory=ReplanOpts)
+    strict: bool = False
+    max_job_mb: float = 1024.0
+    layers_per_step: int = 6
+    w_prefill: float = 1.0
+    kt_skip: bool = False
+    warm_skip: bool = True
+    scan_ns_per_kb: float = 2.0
+    debug_nopoison: bool = False
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "ReplanSettings":
+        env = os.environ if env is None else env
+        return cls(opts=ReplanOpts.from_env(env),
+                   strict=env.get(_ENV_REPLAN_STRICT, "0") == "1",
+                   max_job_mb=float(env.get(_ENV_REPLAN_MAX_JOB_MB, "1024")),
+                   layers_per_step=int(env.get(_ENV_REPLAN_LAYERS_PER_STEP, "6")),
+                   w_prefill=float(env.get(_ENV_REPLAN_W_PREFILL, "1.0")),
+                   kt_skip=env.get(_ENV_REPLAN_KT_SKIP, "0") == "1",
+                   warm_skip=env.get(_ENV_REPLAN_WARM_SKIP, "1") == "1",
+                   scan_ns_per_kb=float(env.get(_ENV_REPLAN_SCAN_NS_PER_KB, "2.0")),
+                   debug_nopoison=env.get(_ENV_REPLAN_DEBUG_NOPOISON) == "1")
 
 
 
@@ -315,6 +470,10 @@ class PrismEnvConfig:
     @property
     def replan_dump(self) -> str | None:
         return self.env.get(_ENV_REPLAN_DUMP)
+
+    def replan_settings(self) -> ReplanSettings:
+        """All other SGLANG_PRISM_REPLAN_* knobs, parsed (and GATE validated) when the re-planner is built."""
+        return ReplanSettings.from_env(self.env)
 
     @property
     def pool_log(self) -> str | None:

@@ -6,7 +6,7 @@ A fixed set of S VRAM slots, each holding one **whole** routed expert (all K row
 and down) in the GPU store format (MXFP4 codes + E8M0 scales, K-major, identity row index).
 Which (layer, expert) sits in which slot is a *plan* decision re-made at turn boundaries from
 the routing this session has shown so far (causal), seeded at load time from the planner's
-wikitext routing prior. It is not an LRU: the pick is the planner's benefit-per-byte rule at
+calibration routing prior. It is not an LRU: the pick is the planner's benefit-per-byte rule at
 expert granularity (all slots cost the same VRAM, so the order is f[l,e] * live_bytes[l,e]),
 made once per turn, with the migration bounded per job.
 
@@ -143,7 +143,7 @@ def pick_experts(value: np.ndarray, slots: int) -> np.ndarray:
 
 def estimate_freq(prior: np.ndarray, n0: float, decode_counts: np.ndarray, decode_tokens: float,
                   prefill_counts: np.ndarray, prefill_tokens: float) -> np.ndarray:
-    """P(expert runs per decode token): wiki prior worth n0 tokens + all past decode + this
+    """P(expert runs per decode token): calibration prior worth n0 tokens + all past decode + this
     turn's prefill (causal: nothing from the decode it is about to serve)."""
     return (n0 * prior + decode_counts + prefill_counts) / (n0 + decode_tokens + prefill_tokens)
 
@@ -234,7 +234,7 @@ class ExpertPool:
                       "down": ResidentTier(shard("down"))}
         return self.tiers
 
-    # ── initial plan (wiki prior) ─────────────────────────────────────────
+    # ── initial plan (calibration prior) ──────────────────────────────────
     def initial_selection(self) -> np.ndarray:
         if self._initial is None:
             self._initial = pick_experts(self.prior * self.live, self.S)

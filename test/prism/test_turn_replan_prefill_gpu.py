@@ -178,7 +178,7 @@ def test_prefill_vram_apply_between_chunks(tmp_path, monkeypatch, async_apply):
 @cuda_required
 @kt_required
 def test_prefill_kt_mask_does_not_leak_into_decode(tmp_path, monkeypatch):
-    monkeypatch.setenv("SGLANG_PRISM_REPLAN_KT_SKIP", "0")   # decode mask must stay all-zero
+    monkeypatch.setenv("SGLANG_PRISM_REPLAN_KT_SKIP", "0")   # (the default) decode mask must stay all-zero
     w = _weights(seed=14)
     calib, cpath = _calib(tmp_path, 0.05)
     ex = _executor(_plan(BASE, cpath), calib, w)
