@@ -73,7 +73,11 @@ Overhead controls (runtime/config.py, all default off = the behaviour above; see
   next ones), gathers the block columns with numpy, and writes into one pinned staging buffer allocated at load.
   SGLANG_PRISM_REPLAN_STAGE_CPUS / _STAGE_NICE pin / deprioritize that thread.
 * SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS=N: no job while fewer than N decode tokens arrived since the
-  last one (a 3-token warm-up request starts nothing); the routing evidence carries over.
+  last one (a 3-token warm-up request starts nothing); the routing evidence carries over.  It counts decode
+  tokens only, so the first request after a load (or a reset) never starts a job at its prefill end.
+* SGLANG_PRISM_REPLAN_MIN_EVIDENCE_TOKENS=N (exclusive with the above): no job while the new evidence a job
+  would use, decode tokens + W_PREFILL x prefill tokens since the last job (the weighting of estimate_freq),
+  is below N.  A long prompt starts a job at its own prefill end; a tiny warm-up request still starts nothing.
 * SGLANG_PRISM_REPLAN_FILL_AT_LOAD=1: the prior-only load-time fill runs when the last layer registers.
 * SGLANG_PRISM_REPLAN_ASYNC_APPLY=1: a layer's new arena content is built in a scratch buffer on a side
   stream (H2D of the staged blocks + D2D of the kept ones), overlapping a decode step; at the next step
@@ -89,6 +93,20 @@ Overhead controls (runtime/config.py, all default off = the behaviour above; see
   instead of warm + cold partials, ~1 ulp of the partial scale); every other pair is.  See prefill_plan().
 * SGLANG_PRISM_REPLAN_GATE=skip|shrink: a job runs (or keeps only the regions) whose predicted gain,
   planner objective delta x expected decode tokens, covers the measured apply cost.
+
+Reset (between requests)
+------------------------
+``reset()`` returns to the just-loaded state without a restart, for benchmarks of independent requests
+(PrismRuntime.reset_state, server endpoint POST /prism/reset; main thread, no request running).  A job in
+flight is taken out of the way first (quiesce: a staging thread is waited for, then the job is dropped; a
+default apply stopped between layers leaves every layer consistent, an async build that was not switched only
+wrote scratch buffers).  The delta content then returns to what the load-time fill left (mark_load_state)
+through a normal apply toward that target, so only the diff moves and an apply failure is fatal as always;
+row_off / k_index, poison, skip masks, kt mask, prefill-VRAM sets follow from the content as after any apply,
+and arena slots past the content are zeroed like a fresh arena.  The routing counters, _last_prefill, the token
+EMA, backoff, deferred count, pending turn and the job counter return to their post-load values.  The stats log
+gets one row with "kind": "reset"; later job rows carry "reset_epoch".  status() keeps lifetime counts of
+applied / gated / failed jobs; "jobs_deferred" counts since the load or the last reset.
 
 Configuration and failures
 --------------------------
@@ -460,6 +478,11 @@ class TurnReplanner:
         self.last_error: Optional[str] = None
         self.hook_installed = False
         self.async_fallback: Optional[str] = None
+        # reset() (between requests): the delta content and job counter right after the load-time fill
+        self._load_content: Optional[dict] = None     # (l, p) -> [(e, blk)]; None = no fill applied yet
+        self._seq_at_load = 0
+        self.n_resets = 0
+        self.last_reset: Optional[dict] = None
         a = dict(np.load(asset_path))
         La = a["f_old"].shape[0]
         if num_layers < La:      # truncated model: keep layers [0, num_layers), scale the expert budget
@@ -929,21 +952,39 @@ class TurnReplanner:
         return sum((max(nstage[p], 1) * CODE_ROWS * self.N[p] + 63) // 64 * 64 +
                    (max(nstage[p], 1) * self.N[p] + 63) // 64 * 64 for p in PROJS)
 
+    def _evidence_short(self, dc, pc_cum) -> Optional[str]:
+        """The evidence gate: None = solve now, else why the job is deferred.  New evidence since the last job:
+        d_new decode tokens (the decode counts are cumulative) and p_new prefill tokens (cumulative prefill counts
+        minus _last_prefill, exactly the prefill the job would use).  MIN_DECODE_TOKENS (raised by the backoff)
+        needs d_new; MIN_EVIDENCE_TOKENS needs d_new + w_prefill * p_new, the weight these tokens get in
+        estimate_freq, so a long prompt can start a job at its prefill end."""
+        d_new = dc[0].sum() / self.top_k - self._last_job_dtok
+        if self._min_tokens_now > 0 and d_new < self._min_tokens_now:
+            return f"{int(d_new)} new decode tokens < {self._min_tokens_now}"
+        need = self.opts.min_evidence_tokens
+        if need > 0:
+            last = self._last_prefill
+            p_new = (pc_cum[0] if last is None else np.maximum(pc_cum[0] - last[0], 0)).sum() / self.top_k
+            ev = d_new + self.w_prefill * p_new
+            if ev < need:
+                return (f"new evidence {ev:.0f} tokens ({int(d_new)} decode + {self.w_prefill:g} x {int(p_new)} "
+                        f"prefill) < {need}")
+        return None
+
     def start_job(self, sync: bool = False, prior_only: bool = False) -> Optional[Job]:
         """Solve + diff + stage on a CPU thread (sync: on the caller).  Returns None when the evidence
-        gate (SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS) defers the solve to a later turn."""
+        gate (SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS / _MIN_EVIDENCE_TOKENS) defers the solve to a later turn."""
         if prior_only or self.recorder is None:
             dc = np.zeros((self.L, self.E)); pc_cum = None
         else:
             dc, pc_cum = self._counts()
-            if self._min_tokens_now > 0:
-                d_new = dc[0].sum() / self.top_k - self._last_job_dtok
-                if d_new < self._min_tokens_now:
-                    # too little new routing evidence (e.g. the 3-token warm-up request): no job; the decode and
-                    # prefill counts keep accumulating into the next one (_last_prefill is left as is)
-                    self.n_deferred += 1
-                    logger.info("[prism] turn re-plan deferred: %d new decode tokens < %d", int(d_new), self._min_tokens_now)
-                    return None
+            why = self._evidence_short(dc, pc_cum)
+            if why is not None:
+                # too little new routing evidence (e.g. the 3-token warm-up request): no job; the decode and
+                # prefill counts keep accumulating into the next one (_last_prefill is left as is)
+                self.n_deferred += 1
+                logger.info("[prism] turn re-plan deferred: %s", why)
+                return None
         self._seq += 1
         job = Job(seq=self._seq, t_start=time.perf_counter())
         if pc_cum is None:
@@ -1637,6 +1678,10 @@ class TurnReplanner:
                "wait_s": round(time.perf_counter() - job.t_start, 2), "pending_bytes": job.pending_bytes,
                "from_warm_store": job.n_from_warm, "skips": self._skip_counts(),
                "error": job.error, "t": time.time()}
+        if getattr(job, "kind", None) == "reset":
+            return row                               # reset() counts and logs its own row
+        if self.n_resets:
+            row["reset_epoch"] = self.n_resets       # jobs after the n-th reset (seq restarts at each reset)
         if self.opts != ReplanOpts():                # new fields only when an overhead control is on
             row.update(mode=mode, stage_mode=getattr(job, "stage_mode", None), gate=job.gate,
                        deferred=self.n_deferred, min_tokens=self._min_tokens_now)
@@ -1699,6 +1744,7 @@ class TurnReplanner:
             else:
                 self.load_fill = "failed"
                 self._job_failed(job, "load-time fill")
+            self.mark_load_state()             # what reset() returns to (empty after a failed fill)
         except ReplanFatal:
             self.load_fill = "failed"
         except Exception as err:
@@ -1739,6 +1785,146 @@ class TurnReplanner:
             return                                # an apply failed: already logged and stopping
         except Exception as err:
             self._fail("decode step hook", err)
+
+    # ── reset to the just-loaded state (module docstring, "Reset") ──────────────
+    def mark_load_state(self) -> None:
+        """Remember the current delta content and job counter as the state reset() returns to (called by
+        _initial_fill after the load-time fill; tests that fill with their own job call it themselves)."""
+        self._load_content = {(l, p): list(self.arenas[l][p].content) for l in self.arenas for p in PROJS}
+        self._seq_at_load = self._seq
+
+    def quiesce(self) -> dict:
+        """Take any job in flight out of the way without leaving a half-applied placement.  Main thread,
+        between requests (no decode step running).  A staging thread is waited for (it cannot be interrupted;
+        it writes only that job's staging buffers), then the job is dropped:
+        * not applied yet (staging / staged / gated out): nothing moved;
+        * default apply, some layers switched: every layer switch is complete in itself (data, row_off /
+          k_index, poison, skip masks of a layer change together in apply_job), so the placement is
+          consistent -- partly old, partly new -- and reset() restores from it like from any placement;
+        * async apply, a layer built but not switched: the build wrote only the scratch / landing buffers;
+          the device sync below waits for it, the arena never saw it."""
+        out = {}
+        self._in_prefill = False                 # a staging thread pauses while this is set
+        if self._ktmask_saved is not None:       # a prefill forward that never reached its end
+            for l, m in self._ktmask_saved.items():
+                self._ktmask[l].copy_(m)
+            self._ktmask_saved = None
+        job, th = self._job, self._thread
+        if job is not None:
+            t0 = time.perf_counter()
+            state = "staging" if not job.done.is_set() else "staged"
+            if th is not None and th.is_alive():
+                th.join()
+            job.done.wait()
+            if hasattr(job, "pending"):
+                state = "built" if getattr(job, "built", None) is not None else "partially_applied"
+            out = {"seq": job.seq, "state": state, "wait_s": round(time.perf_counter() - t0, 4),
+                   "layers_left": len(getattr(job, "pending", []) or [])}
+            logger.info("[prism] turn re-plan reset: dropped job %d (%s)", job.seq, state)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()             # side-stream builds, staging H2D reads, earlier steps
+        self._job = None
+        self._thread = None
+        self._turn_pending = False
+        return out
+
+    def _restore_job(self, target: dict) -> Job:
+        """A job toward `target` ((l, p) -> [(e, blk)]): no solve, no gate, no byte cap; adds staged now, on
+        the caller (the default staging path, as for the load-time fill)."""
+        job = Job(seq=self._seq_at_load, t_start=time.perf_counter())
+        job.kind = "reset"
+        nstage = {p: 0 for p in PROJS}
+        t0 = time.perf_counter()
+        for key in sorted((l, p) for l in self.arenas for p in PROJS):
+            l, p = key
+            cur, tgt = set(self.arenas[l][p].content), sorted(target.get(key, []))
+            adds = sorted(set(tgt) - cur)
+            job.target[key] = tgt
+            job.removes[key] = sorted(cur - set(tgt))
+            job.adds[key] = [(e, b, nstage[p] + i) for i, (e, b) in enumerate(adds)]
+            nstage[p] += len(adds)
+        job.solve_s = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        try:
+            job.staged = self._staging_views(nstage, False)
+            if any(nstage.values()):
+                self._stage_torch(job)
+        except Exception as err:                 # nothing applied; reset() reports it
+            job.error = repr(err)
+            logger.exception("[prism] turn re-plan reset: staging failed")
+        job.stage_s = time.perf_counter() - t1
+        job.stage_mode = "torch"
+        job.done.set()
+        return job
+
+    def _zero_tails(self) -> None:
+        """Arena slots past the content (never read: row_off bounds every kernel) back to the zeros a fresh
+        arena has, so the arena bytes equal the just-loaded ones exactly."""
+        for ar in self.arenas.values():
+            for a in ar.values():
+                n = len(a.content)
+                a.codes[n * CODE_ROWS:].zero_()
+                a.scales[n:].zero_()
+                a.k_index[n * BLK:].zero_()
+
+    def reset(self) -> dict:
+        """Back to the just-loaded state, without a restart (benchmarks of independent requests).  Main
+        thread, between requests: the caller guarantees no request is running (the server endpoint refuses
+        otherwise).  The delta content returns to the load-time fill through a normal apply (only the diff
+        moves; apply failures are fatal as always), the routing counters and every piece of job bookkeeping
+        return to their post-load values.  Raises RuntimeError when it cannot (re-plan disabled after a failure,
+        a failed staging of the restore): the placement is then consistent but not the load-time one."""
+        t0 = time.perf_counter()
+        dropped = self.quiesce()
+        info = {"kind": "reset", "epoch": self.n_resets + 1, "dropped_job": dropped or None}
+        if not self.enabled and self.load_fill != "pending":
+            raise RuntimeError(f"turn re-plan is disabled ({self.disabled_reason}); its placement is left as last "
+                               f"applied and cannot be reset")
+        if self.recorder is not None:
+            d, pf = self._counts()
+            info["decode_tokens_cleared"] = int(d[0].sum() // self.top_k)
+            info["prefill_tokens_cleared"] = int(pf[0].sum() // self.top_k)
+            self.recorder.reset()
+        moved = {"adds": 0, "removes": 0, "h2d_bytes": 0, "stage_s": 0.0, "apply_s": 0.0}
+        if self._load_content is not None:
+            job = self._restore_job(self._load_content)
+            if job.error is not None:
+                self._job_failed(job, "reset")
+                raise RuntimeError(f"turn re-plan reset failed while staging: {job.error}")
+            if any(job.adds.values()) or any(job.removes.values()):
+                row = self.apply_job(job)        # fatal on failure (ReplanFatal), like every apply
+                moved = {k: row[k] for k in ("adds", "removes", "h2d_bytes", "stage_s", "apply_s")}
+        elif any(a.content for ar in self.arenas.values() for a in ar.values()):
+            raise RuntimeError("turn re-plan reset: no load-time state recorded but the delta tier holds blocks")
+        self._zero_tails()
+        # job bookkeeping, as right after the load-time fill
+        self._seq = self._seq_at_load
+        self._last_prefill = None
+        self._min_tokens_now = self.opts.min_decode_tokens
+        self.__dict__.pop("_backoff_k", None)
+        self.__dict__.pop("_last_vals", None)
+        self._last_job_dtok = 0.0
+        self._tok_ema = float(self.opts.horizon_init)
+        self._last_job_start_tok = None
+        self.n_deferred = 0
+        self._stage_free = None
+        self._last_flip_ev = None
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self.n_resets += 1
+        info.update(moved)
+        info.update(resident_bytes=int(sum(len(self.arenas[l][p].content) * self.blk_bytes[p]
+                                           for l in self.arenas for p in PROJS)),
+                    seconds=round(time.perf_counter() - t0, 4), t=time.time())
+        self.last_reset = info
+        self.stats.append(info)
+        if self.log_path:
+            with open(self.log_path, "a") as fh:
+                fh.write(json.dumps(info) + "\n")
+        logger.info("[prism] turn re-plan reset: %s", info)
+        if self.dump_path:
+            self.placement_dump(self.dump_path)
+        return info
 
     # ── failure handling (module docstring, "Configuration and failures") ────────
     def _stop(self, message: str, exc: Optional[BaseException] = None) -> None:
@@ -1795,7 +1981,7 @@ class TurnReplanner:
                 "jobs_applied": self.jobs_applied, "jobs_gated": self.jobs_gated,
                 "jobs_deferred": self.n_deferred, "jobs_failed": self.jobs_failed, "last_error": self.last_error,
                 "async_apply": bool(self.opts.async_apply), "async_fallback": self.async_fallback,
-                "kt_skip": bool(self._kt_decode_skip)}
+                "kt_skip": bool(self._kt_decode_skip), "resets": self.n_resets}
 
     def _after_job(self, job) -> None:
         """SGLANG_PRISM_REPLAN_BACKOFF: after a gated-out job the next solve waits for EMA(decode tokens

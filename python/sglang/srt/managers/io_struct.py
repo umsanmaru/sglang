@@ -1852,6 +1852,22 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class PrismResetReqInput(BaseReq, kw_only=True):
+    # POST /prism/reset: return prism's adaptive state (turn re-plan placement, routing counters, threshold
+    # controller) to the just-loaded state between independent benchmark requests. flush_cache: also flush the
+    # radix cache, so the next prompt is prefilled in full as on a fresh server.
+    flush_cache: bool = True
+
+
+class PrismResetReqOutput(BaseReq, kw_only=True):
+    success: bool
+    message: str = ""
+    # True when refused because requests are running or queued.
+    busy: bool = False
+    # PrismRuntime.reset_state() summary (msgpack-native), None on failure.
+    result: Optional[Dict[str, Any]] = None
+
+
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):
     corpus_id: Optional[str] = None
     file_path: Optional[str] = None

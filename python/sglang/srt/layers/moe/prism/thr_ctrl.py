@@ -34,6 +34,10 @@ _warn_unreachable gives for a static hot tier); if a window has no host rows at 
   device table, read by the GPU tiers whose compare is false for NaN, stays calib * alpha).
 * Tables have one extra expert row E (a copy of row E-1): the warm decode tiers of the re-planner
   give a fully promoted expert the dummy id E, and its kernels read that row (no rows use it).
+
+``ThresholdController.reset()`` returns every layer to its just-registered state between requests
+(alpha = 1, live tables = calib with the host floor, counters, window position and log cleared); it is
+part of PrismRuntime.reset_state (POST /prism/reset).
 """
 
 from __future__ import annotations
@@ -117,6 +121,27 @@ class LayerThresholdState:
         return self.prom_units
 
 
+    @torch.no_grad()
+    def reset(self) -> dict:
+        """Back to the just-registered state (between requests; no step may run): alpha = 1, live tables
+        rewritten from calib (the host table with host_floor, as attach_replan left it), every counter, the
+        window position and the log cleared.  prom_units belongs to the re-planner (derived from its
+        placement) and is left alone.  Returns what was cleared."""
+        out = {"windows_done": int(self.windows_host[0]), "tokens": int(self.tokens.item()),
+               "alpha": [round(float(a), 6) for a in self.alpha.tolist()]}
+        self.live_dev.copy_(self.calib_dev)
+        host = self.calib_dev.to("cpu", copy=True)
+        if self.host_floor > 0:
+            host.clamp_(min=self.host_floor)
+        self.live_host.copy_(host)
+        for t in (self.gpu_ctr, self.cpu_ctr, self.prom_ctr, self.snap, self.tokens,
+                  self.windows_host):
+            t.zero_()
+        self.alpha.fill_(1.0)
+        self.log.fill_(float("nan"))
+        return out
+
+
 class ThresholdController:
     """Owns every layer's LayerThresholdState and launches the per-step update."""
 
@@ -190,6 +215,16 @@ class ThresholdController:
                              for i, p in enumerate(PROJ_ORDER)} for w in windows],
             }
         return out
+
+    def reset(self) -> dict:
+        """Every layer back to its just-registered state (LayerThresholdState.reset); between requests, on
+        the thread that launches the steps, with the device idle.  Returns a summary of what was cleared."""
+        per = {idx: s.reset() for idx, s in sorted(dict(self._layers).items())}
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return {"layers": len(per),
+                "windows_cleared": max((v["windows_done"] for v in per.values()), default=0),
+                "tokens_cleared": max((v["tokens"] for v in per.values()), default=0)}
 
     def _targets(self, layer_idx: int) -> tuple[float, ...]:
         # Budgets are per layer and proj; kt and the GPU tiers both read expert 0 (cold_backend).

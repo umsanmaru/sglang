@@ -159,6 +159,17 @@ def is_tp_owner() -> bool:
     return size == 1 or rank == 0
 
 
+def prism_reset_state() -> dict:
+    """POST /prism/reset (scheduler thread, no request running): PrismRuntime.reset_state() of this process.
+    A non-owner MoE-TP rank holds no prism state and reports that.  Raises RuntimeError when prism is not
+    serving in this process."""
+    if _RUNTIME is None:
+        raise RuntimeError("prism is not active in this server (SGLANG_PRISM_PLAN unset or no MoE layer loaded)")
+    if not is_tp_owner():
+        return {"skipped": "not the MoE expert-owner rank"}
+    return _RUNTIME.reset_state()
+
+
 def _get_runtime() -> _PrismRuntime:
     global _RUNTIME
     if _RUNTIME is None:

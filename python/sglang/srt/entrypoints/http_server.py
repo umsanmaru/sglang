@@ -154,6 +154,7 @@ from sglang.srt.managers.io_struct import (
     SendWeightsToRemoteInstanceReqInput,
     SeparateReasoningReqInput,
     SetInternalStateReq,
+    PrismResetReqInput,
     SlowDownReqInput,
     UnloadLoRAAdapterReqInput,
     UpdateWeightFromDiskReqInput,
@@ -1606,6 +1607,28 @@ async def check_weights(
     if per_engine_checksum is not None:
         body["per_engine_checksum"] = per_engine_checksum
     return ORJSONResponse(body, status_code=200 if success else HTTPStatus.BAD_REQUEST)
+
+
+@app.api_route("/prism/reset", methods=["POST"])
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def prism_reset(flush_cache: bool = Query(True)):
+    """Return prism's adaptive state to the just-loaded state (turn re-plan delta tier = load-time fill,
+    routing counters cleared, threshold controller alpha = 1) without a restart, for benchmarks of
+    independent requests. flush_cache=true (default) also flushes the radix cache. Returns after the reset
+    finished; 409 while requests are running or queued.
+    Example: curl -s -X POST http://localhost:30000/prism/reset
+    """
+    results = await _global_state.tokenizer_manager.prism_reset(
+        PrismResetReqInput(flush_cache=flush_cache)
+    )
+    body = [
+        {"success": r.success, "message": r.message, "busy": r.busy, "result": r.result}
+        for r in results
+    ]
+    ok = all(r.success for r in results)
+    busy = any(r.busy for r in results)
+    status = 200 if ok else (HTTPStatus.CONFLICT if busy else HTTPStatus.INTERNAL_SERVER_ERROR)
+    return ORJSONResponse(body[0] if len(body) == 1 else body, status_code=status)
 
 
 @app.api_route("/slow_down", methods=["GET", "POST"])
