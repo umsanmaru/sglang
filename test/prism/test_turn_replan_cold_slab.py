@@ -325,8 +325,9 @@ def test_block_columns_rejects_partial_and_unaligned_runs():
 
 
 # ── re-planner wiring ──────────────────────────────────────────────────────
-def _asset(path, layers=LAYERS):
+def _asset(path, layers=None):
     """Re-plan asset whose base tiers are the plan's (the solver arrays are a trivial stub)."""
+    layers = LAYERS if layers is None else layers
     arrs = {}
     for p in P:
         arrs[f"tier_{p}"] = np.broadcast_to(_tiers(p), (layers, E, K[p] // 32)).copy()
