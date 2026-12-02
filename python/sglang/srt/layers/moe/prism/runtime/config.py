@@ -128,8 +128,14 @@ _ENV_REPLAN_STAGE_LIGHT = "SGLANG_PRISM_REPLAN_STAGE_LIGHT"
 _ENV_REPLAN_STAGE_CPUS = "SGLANG_PRISM_REPLAN_STAGE_CPUS"
 # nice value of the staging thread (default 0).
 _ENV_REPLAN_STAGE_NICE = "SGLANG_PRISM_REPLAN_STAGE_NICE"
-# No job while fewer than N decode tokens arrived since the last one (default 0 = always solve).
+# No job while fewer than N decode tokens arrived since the last one (default 0 = always solve). Counts decode
+# tokens only, so the first request after a load never starts a job at its prefill end, however long its prompt.
 _ENV_REPLAN_MIN_DECODE_TOKENS = "SGLANG_PRISM_REPLAN_MIN_DECODE_TOKENS"
+# No job while the new routing evidence a job would use is below N tokens (default 0 = off): decode tokens since
+# the last job + SGLANG_PRISM_REPLAN_W_PREFILL x prefill tokens since the last job (the same weighting as the
+# routing estimate). A long prompt can start the first job; a tiny warm-up request still starts nothing. Exclusive
+# with MIN_DECODE_TOKENS (setting both is an error).
+_ENV_REPLAN_MIN_EVIDENCE_TOKENS = "SGLANG_PRISM_REPLAN_MIN_EVIDENCE_TOKENS"
 # 1 = the prior-only fill runs when the last layer registers (default: at the first prefill).
 _ENV_REPLAN_FILL_AT_LOAD = "SGLANG_PRISM_REPLAN_FILL_AT_LOAD"
 # 1 = build a layer's new content on a side stream and switch it at the next step boundary.
@@ -182,6 +188,7 @@ class ReplanOpts:
     stage_cpus: Optional[set] = None
     stage_nice: int = 0
     min_decode_tokens: int = 0
+    min_evidence_tokens: int = 0           # decode + w_prefill x prefill tokens since the last job
     fill_at_load: bool = False
     async_apply: bool = False
     gate: str = "off"                      # off | skip | shrink
@@ -206,12 +213,17 @@ class ReplanOpts:
         gate = g(_ENV_REPLAN_GATE, "off") or "off"
         if gate not in ("off", "skip", "shrink"):
             raise ValueError(f"{_ENV_REPLAN_GATE}={gate!r}: expected off, skip or shrink")
+        min_dec = int(g(_ENV_REPLAN_MIN_DECODE_TOKENS, "0") or 0)
+        min_ev = int(g(_ENV_REPLAN_MIN_EVIDENCE_TOKENS, "0") or 0)
+        if min_dec > 0 and min_ev > 0:
+            raise ValueError(f"{_ENV_REPLAN_MIN_DECODE_TOKENS} and {_ENV_REPLAN_MIN_EVIDENCE_TOKENS} are exclusive: "
+                             f"set one (MIN_EVIDENCE_TOKENS also counts the prompt, weighted by W_PREFILL)")
         horizon = g(_ENV_REPLAN_GATE_HORIZON, "session") or "session"
         if horizon not in ("session", "next"):
             raise ValueError(f"{_ENV_REPLAN_GATE_HORIZON}={horizon!r}: expected session or next")
         return cls(stage_light=g(_ENV_REPLAN_STAGE_LIGHT, "0") == "1", stage_cpus=parse_cpus(g(_ENV_REPLAN_STAGE_CPUS)),
                    stage_nice=int(g(_ENV_REPLAN_STAGE_NICE, "0") or 0),
-                   min_decode_tokens=int(g(_ENV_REPLAN_MIN_DECODE_TOKENS, "0") or 0),
+                   min_decode_tokens=min_dec, min_evidence_tokens=min_ev,
                    fill_at_load=g(_ENV_REPLAN_FILL_AT_LOAD, "0") == "1", async_apply=async_apply, gate=gate,
                    apply_cost=(fix, per_gb), horizon=horizon,
                    horizon_init=float(g(_ENV_REPLAN_GATE_HORIZON_INIT, "200") or 200),

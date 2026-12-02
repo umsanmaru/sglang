@@ -149,6 +149,8 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReqType,
     FinishReasonDict,
     FlushCacheReqInput,
+    PrismResetReqInput,
+    PrismResetReqOutput,
     FreezeGCReq,
     GetHiCacheL3LayoutReq,
     GetHiCacheL3LayoutReqOutput,
@@ -1847,6 +1849,7 @@ class Scheduler(
                 (BatchTokenizedGenerateReqInput, self.handle_batch_generate_request),
                 (BatchTokenizedEmbeddingReqInput, self.handle_batch_embedding_request),
                 (FlushCacheReqInput, self.flush_wrapper.handle),
+                (PrismResetReqInput, self.prism_reset),
                 (ClearHiCacheReqInput, self.clear_hicache_storage_wrapped),
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
@@ -5686,6 +5689,34 @@ class Scheduler(
             )
             success = False
         return success
+
+    def prism_reset(self, recv_req: PrismResetReqInput) -> PrismResetReqOutput:
+        """POST /prism/reset. Runs here, on the scheduler thread, which owns the CUDA context and launches the
+        model's forward passes (and the turn re-plan's decode hook), so nothing else touches prism state while
+        it runs. Refused while any request is running or queued."""
+        if not self.is_fully_idle():
+            return PrismResetReqOutput(
+                success=False,
+                busy=True,
+                message=(
+                    f"requests in flight (#running-req: {len(self.running_batch.reqs)}, "
+                    f"#queue-req: {len(self.waiting_queue)}); retry when the server is idle"
+                ),
+            )
+        import json
+
+        from sglang.srt.layers.moe.prism.method import prism_reset_state
+
+        try:
+            result = prism_reset_state()
+            if recv_req.flush_cache:
+                result["cache_flushed"] = bool(self.flush_cache())
+        except Exception as e:
+            logger.exception("prism reset failed")
+            return PrismResetReqOutput(success=False, message=repr(e))
+        # msgpack-native for the IPC hop
+        result = json.loads(json.dumps(result, default=str))
+        return PrismResetReqOutput(success=True, result=result)
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
         return self.internal_state.get_internal_state(recv_req)

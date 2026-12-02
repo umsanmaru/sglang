@@ -250,6 +250,39 @@ class PrismRuntime:
         rp = getattr(self, "_replan", None)
         return None if rp is None else rp.status()
 
+    def reset_state(self) -> dict:
+        """Back to the just-loaded state without a restart, so that independent benchmark requests do not see
+        each other: the turn re-plan's delta tier returns to its load-time fill and its job bookkeeping to the
+        post-load values (TurnReplanner.reset), the routing counters are cleared, the threshold controller
+        returns to alpha = 1 with tables rewritten from calib (ThresholdController.reset).  mask_stats
+        (measurement only) keeps counting.
+
+        Call it between requests on the thread that runs the model (the scheduler thread: it owns the CUDA
+        context and launches the decode replays), with no request running; the server endpoint
+        (POST /prism/reset) checks that.  Raises RuntimeError when the executor is not built or a part cannot
+        be reset; an apply failure inside it is fatal like any apply (the server stops)."""
+        import time
+
+        if self._executor is None:
+            raise RuntimeError("prism executor not built yet (no layer registered)")
+        t0 = time.perf_counter()
+        cuda = torch.cuda.is_available()
+        if cuda:
+            torch.cuda.synchronize()
+        out: dict = {}
+        rp = getattr(self, "_replan", None)
+        out["replan"] = None if rp is None else rp.reset()
+        rec = getattr(self._executor, "_route_stats", None)
+        if rec is not None:
+            rec.reset()                          # idempotent; the re-planner already cleared its recorder
+            out["route_stats"] = "cleared"
+        out["thr_ctrl"] = None if self.thr_ctrl is None else self.thr_ctrl.reset()
+        if cuda:
+            torch.cuda.synchronize()
+        out["seconds"] = round(time.perf_counter() - t0, 4)
+        out["replan_status"] = self.replan_status()
+        return out
+
     def cold(self):
         if self._cold is None:
             from sglang.srt.layers.moe.prism.cold_backend import KtColdBackend
