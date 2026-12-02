@@ -184,12 +184,14 @@ class PrismRuntime:
             if flag_sync and not cold.flag_sync_on:
                 # env-gated (default off): graph decode joins kt through stream memops and a pinned
                 # busy-polling coordinator instead of host nodes (kt cpu_backend/flag_sync.h)
-                coord = cfg.flag_sync_cpu
-                if 0 <= coord < cfg.cpuinfer_threads:
-                    logger.warning("[prism] SGLANG_PRISM_FLAG_SYNC_CPU=%d is inside the kt worker cores "
-                                   "0..%d: the coordinator will share a core with a kt worker",
-                                   coord, cfg.cpuinfer_threads - 1)
+                # coordinator CPU: unset/"auto" = chosen here, after kt started its pool (coord_cpu.py)
+                from sglang.srt.layers.moe.prism.runtime.coord_cpu import (
+                    resolve_coord_cpu, verify_coord_pinned)
+
+                coord = resolve_coord_cpu(cfg.flag_sync_cpu, cpuinfer_threads=cfg.cpuinfer_threads,
+                                          device=device, log=logger)
                 cold.flag_sync_start(coord, cfg.flag_sync_spin_us, cfg.flag_sync_sleep_us)
+                verify_coord_pinned(coord, log=logger)
                 # any coordinator error (watchdog release or kt task error) is fatal: flag_monitor.py
                 from sglang.srt.layers.moe.prism.runtime.flag_monitor import FlagSyncMonitor
 
