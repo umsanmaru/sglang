@@ -74,6 +74,11 @@ _ENV_COLD_SPLIT = "SGLANG_PRISM_COLD_SPLIT"
 # 미설정 = 물리 코어 수(HT 제외). cold_load 시점의 kt 워커들은 50 ms 뒤 condvar에서
 # 잠들므로(worker_pool.cpp) prepare 구간에 코어를 다 써도 경합하지 않는다.
 _ENV_LOAD_THREADS = "SGLANG_PRISM_LOAD_THREADS"
+# 읽기와 layer 등록을 겹친다 (opt-in). 한 layer의 routed expert 텐서가 전부 채워진 시점에
+# 그 layer의 process_weights_after_loading을 background thread 하나에서 바로 돌린다 —
+# 나머지 shard를 읽는 동안 등록이 진행되고, 원본(full) 텐서도 그때 풀려 host peak가 내려간다.
+# 미설정이면 기존 동작(전부 읽은 뒤 순서대로 등록) 그대로다.
+_ENV_STREAM_REGISTER = "SGLANG_PRISM_STREAM_REGISTER"
 # effective sparsity 실측 (mask_stats.py): 출력 json 경로. sparse plan + eager decode에서만 값이 쌓인다.
 _ENV_MASK_STATS = "SGLANG_PRISM_MASK_STATS"
 _ENV_MASK_STATS_EVERY = "SGLANG_PRISM_MASK_STATS_EVERY"
@@ -336,6 +341,7 @@ class PrismMoEMethod(FusedMoEMethodBase):
         self.gpu_method = gpu_method  # create_moe_runner 등 미지 속성의 위임처
         self.layer_id = layer_id
         self._registered = False
+        self._stream_future = None   # stream_note_loaded가 건 background 등록 (없으면 None)
         rank, size, ep = moe_tp_coords()
         if ep != 1:
             raise NotImplementedError(
@@ -351,7 +357,7 @@ class PrismMoEMethod(FusedMoEMethodBase):
     def __getattr__(self, name):
         # __init__ 이전/자기 속성 미존재 시 재귀 방지 (kt의 알려진 함정)
         if name in ("gpu_method", "layer_id", "_registered", "tp_rank", "tp_size", "is_owner",
-                    "prism_tp_mode"):
+                    "prism_tp_mode", "_stream_future"):
             raise AttributeError(name)
         return getattr(self.gpu_method, name)
 
@@ -425,9 +431,19 @@ class PrismMoEMethod(FusedMoEMethodBase):
                                   extra_weight_attrs)
 
     def process_weights_after_loading(self, layer) -> None:
+        fut = self._stream_future
+        if fut is not None:
+            # 읽는 도중에 이미 background 등록을 걸었다 — 끝나기를 기다리고(예외는 여기서 다시 난다) 끝.
+            fut.result()
+            return
+        self._process_weights_now(layer)
+
+    def _process_weights_now(self, layer, stream: bool = False) -> None:
         if not self.is_owner:
             self._registered = True   # 가진 것이 없다 — 등록할 것도 없다
             return
+        if self._registered:
+            return                    # 두 번 등록하지 않는다 (가중치는 이미 풀렸다)
         runtime = _get_runtime()
         # 파라미터는 CPU에 그대로 있다: `keeps_params_on_host`가 loader.py의
         # device_loading_context에게 왕복을 건너뛰게 한다. cold 주입은 C++가 host
@@ -437,7 +453,9 @@ class PrismMoEMethod(FusedMoEMethodBase):
         import time as _time
         # 로딩 훅만 torch 스레드를 되돌린다 (model_runner.load_model이 전역 1로 고정).
         # 원복은 finally에서 — 추론 경로는 다시 1스레드여야 한다 (kt가 자기 풀을 쓴다).
-        _threads_want = _load_threads()
+        # 겹쳐 등록(stream)할 때는 올리지 않는다: 읽는 thread와 등록 thread가 각자 104개짜리
+        # OpenMP 팀을 굴리면 서로 헛돈다. 무거운 루프는 formats._expert_pool_map의 전용 pool이 맡는다.
+        _threads_want = torch.get_num_threads() if stream else _load_threads()
         _threads_saved = torch.get_num_threads()
         if _threads_want != _threads_saved:
             torch.set_num_threads(_threads_want)
@@ -527,6 +545,79 @@ class PrismMoEMethod(FusedMoEMethodBase):
             # sparsity 때문에 갈리는 지점이다.
             out = out * rsf
         return StandardCombineInput(hidden_states=out.to(x.dtype))
+
+
+# ---------------------------------------------------------------------------
+# 읽기와 등록 겹치기 (SGLANG_PRISM_STREAM_REGISTER=1)
+# ---------------------------------------------------------------------------
+
+_STREAM_STATE: dict = {}      # FusedMoE 모듈 경로 → {"module", "qm", "seen", "expected"} | False
+_STREAM_POOL = None
+_STREAM_FUTURES: list = []
+
+
+def stream_register_enabled() -> bool:
+    return bool(os.environ.get(_ENV_PLAN)) and os.environ.get(_ENV_STREAM_REGISTER) == "1"
+
+
+def stream_note_loaded(model, param_name: str, expert_id, shard_id, params_dict) -> None:
+    """모델 load_weights가 routed expert 텐서 하나를 파라미터에 쓴 직후 부른다.
+
+    layer의 expert 파라미터가 **전부** 채워졌는지를 (파라미터, expert, shard) 집합의 크기로 판정한다:
+    w13_*는 expert마다 gate/up 두 번, w2_*는 한 번 쓰이므로 기대값은 E × (2·#w13 파라미터 + #w2 파라미터)다.
+    집합이라 중복 호출은 세지 않고, 하나라도 빠지면 영영 같아지지 않는다 — 그 layer는 기존 경로
+    (전부 읽은 뒤 등록)로 남는다. 즉 판정 실패는 "겹치지 않음"으로만 떨어지고 가중치가 빠지지 않는다.
+    """
+    prefix, leaf = param_name.rsplit(".", 1)
+    st = _STREAM_STATE.get(prefix)
+    if st is None:
+        st = False
+        try:
+            module = model.get_submodule(prefix)
+        except AttributeError:
+            module = None
+        qm = getattr(module, "quant_method", None)
+        if isinstance(qm, PrismMoEMethod) and qm.is_owner:
+            E = _get_runtime().plan.dims.num_experts
+            expected = 0
+            for n in params_dict:
+                if n.startswith(prefix + "."):
+                    lf = n[len(prefix) + 1:]
+                    if lf.startswith("w13_"):
+                        expected += 2 * E
+                    elif lf.startswith("w2_"):
+                        expected += E
+            st = {"module": module, "qm": qm, "seen": set(), "expected": expected}
+        _STREAM_STATE[prefix] = st
+    if st is False or st["seen"] is None:
+        return
+    st["seen"].add((leaf, int(expert_id), shard_id))
+    qm = st["qm"]
+    if len(st["seen"]) != st["expected"] or qm._stream_future is not None or qm._registered:
+        return
+    # 앞서 건 등록이 실패했으면 여기서 바로 터뜨린다 (끝까지 읽고 나서야 알게 되지 않도록).
+    for f in _STREAM_FUTURES:
+        if f.done():
+            f.result()
+    global _STREAM_POOL
+    if _STREAM_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        # worker는 하나: 등록은 layer 순서대로, kt 주입도 직렬이다.
+        _STREAM_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prism-stream-register")
+    dev = torch.cuda.current_device() if torch.cuda.is_available() else None
+    module = st["module"]
+
+    def _job():
+        if dev is not None:
+            torch.cuda.set_device(dev)   # hot 스토어의 device는 호출 thread의 current device다
+        qm._process_weights_now(module, stream=True)
+
+    logger.info("[prism] layer %d: all %d expert tensors loaded — registering in background",
+                qm.layer_id, st["expected"])
+    qm._stream_future = _STREAM_POOL.submit(_job)
+    _STREAM_FUTURES.append(qm._stream_future)
+    st["seen"] = None   # 판정 끝 — 집합을 놓는다
 
 
 # ---------------------------------------------------------------------------

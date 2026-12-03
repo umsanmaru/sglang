@@ -3019,6 +3019,16 @@ class KimiK3LinearForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
+        # prism: layer의 routed expert가 다 채워지면 읽는 도중에 등록을 시작한다 (opt-in).
+        _prism_stream_note = None
+        try:
+            from sglang.srt.layers.moe.prism import method as _prism_method
+
+            if _prism_method.stream_register_enabled():
+                _prism_stream_note = _prism_method.stream_note_loaded
+        except ImportError:
+            pass
+
         num_hidden_layers = self.config.num_hidden_layers
         for args in weights:
             name, loaded_weight = args[:2]
@@ -3122,6 +3132,8 @@ class KimiK3LinearForCausalLM(nn.Module):
                         expert_id=expert_id,
                         shard_id=shard_id,
                     )
+                    if _prism_stream_note is not None:
+                        _prism_stream_note(self, name, expert_id, shard_id, params_dict)
                     break
                 else:
                     if (

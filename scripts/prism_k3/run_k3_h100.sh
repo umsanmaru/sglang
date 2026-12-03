@@ -52,7 +52,10 @@ else
   EXTRA+=(--model-loader-extra-config '{"enable_multithread_load": false}')
 fi
 
-exec numactl --interleave=all -- python -m sglang.launch_server \
+# 일반 메모리의 NUMA 배치. 기본은 두 node에 번갈아. warm이 큰 plan(planner plan: ~246 GiB)은 warm 전부와
+# cold 절반이 GPU 0의 node에 몰려 그 node가 먼저 찬다(kernel OOM, CONSTRAINT_MEMORY_POLICY) —
+# 그때는 K3_NUMACTL="--preferred=1"로 나머지를 다른 node로 보낸다 (2026-12-03 Lambda 8480+ 실측).
+exec numactl ${K3_NUMACTL:---interleave=all} -- python -m sglang.launch_server \
   --host 127.0.0.1 --port "$PORT" \
   --model-path "$MODEL" \
   --tensor-parallel-size "$TP" \

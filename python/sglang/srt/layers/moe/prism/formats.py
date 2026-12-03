@@ -743,12 +743,41 @@ def _gather_rows(src: torch.Tensor, ti: TierIndex, uniform_k, band_start) -> tor
     if band_start is not None:
         return (src[:, :, band_start: band_start + uniform_k].transpose(1, 2).contiguous().reshape(-1, N))
     out = torch.empty(int(ti.row_off[-1]), N, dtype=src.dtype)
-    for e in range(E):
-        o0, o1 = int(ti.row_off[e]), int(ti.row_off[e + 1])
+    row_off_l = ti.row_off.tolist()
+
+    def _one(e: int) -> None:
+        o0, o1 = row_off_l[e], row_off_l[e + 1]
         if o1 > o0:
             rows = ti.idx[o0:o1].to(torch.int64)
             out[o0:o1] = src[e].t().index_select(0, rows)
+
+    # cold와 같은 이유로 expert 루프를 pool로 돈다 (warm이 큰 plan에서 이 루프가 prepare의 대부분이었다).
+    _expert_pool_map(_one, E)
     return out
+
+
+# expert 루프용 pool 크기. torch intra-op thread 수와 무관하게 고정한다 — 겹쳐 등록할 때는
+# intra-op이 1이라 거기서 유도하면 pool이 1개가 된다.
+_PREP_POOL_WORKERS = 64
+
+
+def _expert_pool_map(fn, n: int) -> None:
+    """fn(e)를 e=0..n-1에 대해 thread pool로 돈다. pool 안에서는 intra-op thread를 1로 둔다.
+
+    작은 torch 연산을 expert마다 부르는 루프에서 intra-op(OpenMP) thread가 104개면 연산마다
+    104개를 깨우고 모으는 비용이 계산보다 커진다 (2026-12-03 perf 실측: CPU 시간의 99%가 libgomp).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    saved = torch.get_num_threads()
+    if saved != 1:
+        torch.set_num_threads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=_PREP_POOL_WORKERS) as pool:
+            list(pool.map(fn, range(n)))
+    finally:
+        if saved != 1:
+            torch.set_num_threads(saved)
 
 
 def _cold_flat_rows(src: torch.Tensor, ti: TierIndex, real_rows, tile: int, *, pad_value=0, div: int = 1):
@@ -776,18 +805,29 @@ def _cold_flat_rows(src: torch.Tensor, ti: TierIndex, real_rows, tile: int, *, p
             idx = (torch.arange(kr0, dtype=torch.int64) + start).repeat(E) if div == 1 \
                 else torch.zeros(total_k, dtype=torch.int64)
             return flat, off, idx, real_t
-    flat = torch.full((total_k // div * N,), pad_value, dtype=src.dtype)
+    # expert 루프를 thread pool로 돈다. 순차 루프는 index_select가 사실상 단일 thread라
+    # 밴드가 잘게 교차한 plan(K3 planner plan: region당 ~33 밴드)에서 층당 ~45 s였다
+    # (2026-12-03 실측, 896 expert). expert마다 출력 구간이 겹치지 않고 연산은 그대로라
+    # 결과는 비트 단위로 같다. pool 안에서는 intra-op thread를 1로 둔다 (과다구독 방지).
+    flat = torch.empty(total_k // div * N, dtype=src.dtype)
     idx = torch.zeros(total_k, dtype=torch.int64)
-    for e in range(E):
-        kr, kp, o0 = int(real_rows[e]), pad[e], int(off[e])
+    off_l, row_off_l = off.tolist(), ti.row_off.tolist()
+
+    def _one(e: int) -> None:
+        kr, kp, o0 = int(real_rows[e]), pad[e], off_l[e]
+        blk = flat[(o0 // div) * N: ((o0 + kp) // div) * N].view(N, kp // div)
         if kr == 0:
-            continue
-        rows = ti.idx[int(ti.row_off[e]): int(ti.row_off[e]) + kr // div].to(torch.int64)
+            blk.fill_(pad_value)
+            return
+        rows = ti.idx[row_off_l[e]: row_off_l[e] + kr // div].to(torch.int64)
         if div == 1:
             idx[o0: o0 + kr] = rows
-        blk = flat[(o0 // div) * N: ((o0 + kp) // div) * N].view(N, kp // div)
         blk[:, : kr // div] = src[e].index_select(1, rows)
-    return flat.contiguous(), off, idx, real_t
+        if kp > kr:
+            blk[:, kr // div:] = pad_value
+
+    _expert_pool_map(_one, E)
+    return flat, off, idx, real_t
 
 
 def _tensor_view(ptr: int, nbytes: int, dtype: torch.dtype) -> torch.Tensor:
