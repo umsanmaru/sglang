@@ -210,3 +210,23 @@ MEM_FRAC=0.97 ./run_real_roll_pref1.sh plans/k3/kimi_k3_exp8gb_v6_block32_sp50.j
 curl -s localhost:30113/generate -H 'Content-Type: application/json' \
   -d '{"text":"hello","sampling_params":{"max_new_tokens":128,"temperature":0,"ignore_eos":true}}'
 ```
+
+## 10. 추가: warm 절반 실험과 긴 입력 (0절 이후에 측정)
+
+| 구성 | cold thread | NUMA 정책 | 결과 |
+|---|---|---|---|
+| exp8gb_v6 원본 (warm 246.04 GiB) | 94 | preferred=1 | log 값 평균 8.331 tok/s (n=11, 표준편차 0.037) |
+| exp8gb_v6 warm 절반 (warm 123.03 / cold 1216.14 GiB) | 102 | interleave | **9.253 tok/s** (256 token x 3, 첫 25 token 제외, 표준편차 0.007) |
+
+- warm 절반 plan은 planner 결과가 아니다. `halve_warm.py`로 모든 layer의 warm 행 절반을 cold로 돌렸다.
+- 두 구성은 warm 양, thread 수, NUMA 정책이 모두 다르다. 10% 차이를 어느 하나의 효과로 읽을 수 없다. 하나씩만 바꾼 실행은 하지 않았다.
+- warm 절반에서 token 간격은 평균 108.07 ms, 표준편차 2.16 ms(693개). 요청을 반복해도 값이 변하지 않아 서버 warm-up 효과는 없다. 요청 안에서는 뒤로 갈수록 조금 빨라진다(25 token 구간별 9.15 → 9.37).
+- decode 중 GPU 0의 PCIe 수신은 원본 약 26 GB/s, warm 절반 약 18 GB/s였다(1초 평균). warm을 절반으로 줄였는데 수신량은 약 30%만 줄었다.
+- 입력이 길어도 decode 속도는 같다(92 token 뒤 9.31/9.26, 453 token 뒤 9.29/9.30).
+- 입력 처리는 느리다. 453 token에 약 34초로 추정한다(log 시각으로 추정, 직접 측정 아님).
+- **약 1400 token 입력의 prefill에서 GPU 0 CUDA OOM으로 서버가 죽었다.** 로딩 뒤 GPU 0 여유가 1.8 GiB뿐이기 때문이다. 긴 입력을 받으려면 `--chunked-prefill-size`를 줄이거나 hot을 더 줄여야 한다.
+- 이 OOM은 내가 취소된 줄 알았던 ssh 명령이 머신에서 계속 돌면서 일어났다. 로컬에서 취소한 명령은 머신에서 따로 확인해야 한다.
+- warm 절반 plan은 node 0이 약 790 GiB로 끝나 interleave로도 들어간다. interleave로 안전하게 올릴 수 있는 warm은 약 215 GiB까지로 계산된다.
+
+백지 머신에서 다시 하는 절차는 `k3_lambda_reproduce.md`(branch의 `scripts/prism_k3/lambda/REPRODUCE.md`)에 있다.
+변환된 plan 파일은 `k3_plans/converted_prism/`에 보관했다.
