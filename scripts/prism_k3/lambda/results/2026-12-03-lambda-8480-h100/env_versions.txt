@@ -1,0 +1,16 @@
+sglang-k3 7a454607c4f1994261343efe95a1de89fdbd818c
+ktransformers 6e0e7a441d2a8586869120873470d1cbe4042c52
+sglang-orch 8d5cb52a7a9b0620cbde19d4e7264dab718cab38
+torch 2.13.0+cu130
+kt cpu_variant avx512_bf16
+NVIDIA H100 80GB HBM3, 580.105.08
+CPU(s):                                  208
+Model name:                              Intel(R) Xeon(R) Platinum 8480+
+Core(s) per socket:                      52
+Socket(s):                               2
+NUMA node(s):                            2
+6.8.0-1064-nvidia
+[always] madvise never
+always defer [defer+madvise] madvise never
+Mem:            1771          14        1748           0           8        1749
+0352df43ab9ad7b90c37b473adbcdda2d4a7a66b
