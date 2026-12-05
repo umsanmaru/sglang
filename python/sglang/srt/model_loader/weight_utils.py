@@ -1140,6 +1140,11 @@ def _prism_skip_tensor_fn():
             return None
     except Exception:
         return None
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_PRISM_TP_SHARD.get():
+        # 모든 rank가 expert를 intermediate 축으로 나눠 갖는다 — 전부 읽어야 한다.
+        return None
     return lambda name: _PRISM_EXPERT_RE.search(name) is not None
 
 

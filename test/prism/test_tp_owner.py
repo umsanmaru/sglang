@@ -127,3 +127,48 @@ def test_checkpoint_filter_skips_experts_on_nonowner_only(monkeypatch, tmp_path)
     monkeypatch.delenv("SGLANG_PRISM_PLAN")
     _parallel(monkeypatch, 1, 2)
     assert W._prism_skip_tensor_fn() is None       # prism 꺼짐
+
+
+# ── SGLANG_PRISM_TP_SHARD: 모든 rank가 expert를 intermediate 축으로 나눠 갖는다 (tp_shard.py) ──
+def test_tp_shard_every_rank_owns_and_loads_full_rows(monkeypatch, fresh_runtime):
+    from sglang.srt.environ import envs
+
+    with envs.SGLANG_PRISM_TP_SHARD.override(True):
+        for rank in range(2):
+            monkeypatch.setattr(M, "_RUNTIME", None)
+            _parallel(monkeypatch, rank, 2)
+            assert M.tp_shard_coords() == (rank, 2) and M.is_tp_owner()
+            m = M.PrismMoEMethod(_GpuMethod(), layer_id=0)
+            assert m.is_owner and m.prism_tp_mode == "full"
+            registered = {}
+            layer = SimpleNamespace(moe_tp_size=2, moe_tp_rank=rank, layer_id=0,
+                                    register_parameter=lambda n, p: registered.__setitem__(n, p))
+            # 로더는 whole row를 채운다 — 자르는 것은 등록 훅이다
+            m.create_weights(layer, DIMS["num_experts"], DIMS["hidden_size"],
+                             DIMS["intermediate_size"] // 2, torch.bfloat16, weight_loader=None)
+            assert tuple(registered["w13_weight"].shape) == (8, 2 * 128, 256)
+            assert tuple(registered["w2_weight"].shape) == (8, 256, 128)
+            rt = M._get_runtime()
+            assert rt.tp_shard == (rank, 2) and rt.inter_full == 128
+            assert rt.plan.dims.intermediate_size == 64
+
+
+def test_tp_shard_is_off_at_tp1_and_by_default(monkeypatch):
+    from sglang.srt.environ import envs
+
+    _parallel(monkeypatch, 1, 2)
+    assert M.tp_shard_coords() is None and not M.is_tp_owner()
+    with envs.SGLANG_PRISM_TP_SHARD.override(True):
+        _parallel(monkeypatch, 0, 1)
+        assert M.tp_shard_coords() is None
+
+
+def test_tp_shard_reads_experts_on_every_rank(monkeypatch):
+    from sglang.srt.environ import envs
+    from sglang.srt.model_loader import weight_utils as W
+
+    monkeypatch.setenv("SGLANG_PRISM_PLAN", "x.json")
+    _parallel(monkeypatch, 1, 2)
+    assert W._prism_skip_tensor_fn() is not None
+    with envs.SGLANG_PRISM_TP_SHARD.override(True):
+        assert W._prism_skip_tensor_fn() is None

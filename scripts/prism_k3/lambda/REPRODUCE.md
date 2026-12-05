@@ -96,6 +96,28 @@ tmux new-session -d -s nodelog "./nodelog.sh $T"
   `mem_$T.log`의 GPU 0이 81559 MiB를 넘는지 본다. 넘을 것이면 그때 멈춘다.
 - 실패하면 먼저 `sudo dmesg -T | grep -E "oom-kill|Out of memory" | tail`과 log의 첫 Traceback을 본다.
 
+### 5-1. TP shard로 실행 (2026-12-05 추가, GPU에서 아직 돌려 보지 않음)
+
+`TP_SHARD=1`을 주면 expert 행렬을 rank마다 절반씩 나눈다 (`tp_shard.py`). warm을 GPU 두 장의 PCIe로
+나눠 읽고, hot과 cold metadata도 GPU마다 절반씩 들어간다. cold는 rank마다 한 NUMA node에서 thread
+절반으로 계산한다.
+
+```bash
+T=exp8gb_v6_tpshard_t102; P=plans/k3/kimi_k3_exp8gb_v6_block32_sp50.json
+tmux new-session -d -s k3real "TP_SHARD=1 THREADS=102 MEM_FRAC=0.97 K3_NUMACTL=--interleave=all ./run_real.sh $P $T"
+```
+
+- 먼저 GPU 두 장이 서로 다른 socket에 붙었는지 본다: `cat /sys/bus/pci/devices/<주소>/numa_node`.
+  같은 socket이면 warm 두 벌이 그 node에 몰린다 (cold는 그래도 rank마다 다른 node다).
+- log에서 확인할 줄: `TP shard rank r/2: intermediate 3072 -> 1536`, `cold pool = 51 threads on NUMA node n`
+  (rank마다 n이 달라야 한다), 그리고 rank 0·1 모두의 `layer N registered`.
+- rank 0·1이 모두 checkpoint 전체를 읽는다. page cache는 공유되므로 `prefetch_window.sh`는 그대로 쓴다.
+- node당 메모리는 warm 절반 + cold 절반으로 균형이 맞으므로 원본 plan도 interleave로 올라갈 것으로 본다
+  (추정). 5절의 외삽 확인은 두 node 모두에 대해 한다.
+- GPU 4장(TP=4)은 아직 안 된다: NUMA node가 2개면 startup에서 `NotImplementedError`로 멈춘다
+  (kt worker의 core 고정이 겹친다 — kt에 core offset이 먼저 필요하다).
+- 측정 전에 출력이 기존 방식과 같은지 본다 (같은 prompt, temperature 0, 6절의 문장 두 개).
+
 ## 6. 측정
 
 ```bash

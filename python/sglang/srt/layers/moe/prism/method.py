@@ -17,7 +17,8 @@ Prism의 "full 텐서 로드 → K-슬라이스 → 주입" 흐름과 겹치는 
   apply: executor.run_layer 위임 한 줄
 
 TP: MoE-TP owner(rank 0)만 expert를 갖고 나머지 rank는 0을 낸다 (is_tp_owner 참조,
-2026-09-06 — K3를 GPU 2장 dense + CPU expert로 돌리기 위해). EP(a2a)는 미지원. batch size 제약은 없다 — GPU 티어가 pair-native가 되면서
+2026-09-06 — K3를 GPU 2장 dense + CPU expert로 돌리기 위해). `SGLANG_PRISM_TP_SHARD=1`이면
+대신 모든 rank가 expert를 intermediate 축으로 1/size씩 나눠 갖는다 (tp_shard.py). EP(a2a)는 미지원. batch size 제약은 없다 — GPU 티어가 pair-native가 되면서
 그룹 조성의 host 결정이 사라졌고, eager·캡처·prefill이 모두 같은 경로다
 (2026-08-25). executor가 캡처 구간을 자동 감지해 cold를 stream 통합
 (kt host node)으로 돌린다.
@@ -91,9 +92,28 @@ def _load_threads() -> int:
     return max(1, int(os.environ.get(_ENV_LOAD_THREADS, str(default))))
 
 
+def _tp_shard_cold_node(rank: int, size: int) -> int:
+    """TP shard에서 이 rank의 cold pool이 쓸 NUMA node (tp_shard.cold_node_for_rank)."""
+    from sglang.srt.layers.moe.prism.numa import gpu_numa_node, numa_node_count
+    from sglang.srt.layers.moe.prism.tp_shard import cold_node_for_rank
+
+    gpu_nodes = None
+    try:
+        # TP rank r의 device는 rank 0의 device + r이다 (sglang이 gpu_id를 rank 순으로 준다).
+        base = torch.cuda.current_device() - rank
+        if base >= 0 and base + size <= torch.cuda.device_count():
+            gpu_nodes = [gpu_numa_node(base + r) for r in range(size)]
+    except Exception:
+        gpu_nodes = None
+    return cold_node_for_rank(rank, size, numa_node_count(), gpu_nodes)
+
+
 def _hybrid_local_node(device) -> int:
     from sglang.srt.layers.moe.prism.numa import gpu_numa_node
 
+    if _RUNTIME is not None and _RUNTIME.tp_shard is not None:
+        # TP shard의 cold pool은 node 한 칸이다 — plan shard 인덱스는 0뿐이다.
+        return 0
     phys = gpu_numa_node(device)
     numa_map = os.environ.get(_ENV_NUMA_MAP)
     if numa_map:
@@ -138,10 +158,15 @@ class _PrismRuntime:
     per-layer 호출이라 cross-layer 상태를 전역이 들어야 한다)
     """
 
-    def __init__(self, plan: Plan, calib=None):
+    def __init__(self, plan: Plan, calib=None, tp_shard=None, inter_full: Optional[int] = None):
         from sglang.srt.layers.moe.prism.kernels import gpu_store_format
 
         self.plan = plan
+        # MoE-TP shard (tp_shard.py): (rank, size) 또는 None. 켜져 있으면 plan·calib은 이미 이 rank의
+        # 것이고(intermediate가 1/size), inter_full이 모델의 원래 intermediate다 — full weight를
+        # 자를 때와 모델 dims를 대조할 때만 쓴다.
+        self.tp_shard = tp_shard
+        self.inter_full = plan.dims.intermediate_size if inter_full is None else int(inter_full)
         # 스토어 포맷 — plan의 GPU 커널 키가 함의한다 (계약 ①). 파라미터 등록·full 텐서
         # 인출·gather·커널 진입점이 전부 이 객체를 통한다 (formats.py).
         self.fmt = gpu_store_format(plan.kernels.gpu_warm)
@@ -241,6 +266,18 @@ class _PrismRuntime:
             default_threads = max(2, (os.cpu_count() or 4) // 2 - 2)
             threads = int(os.environ.get(_ENV_CPUINFER, str(default_threads)))
             numa_map = os.environ.get(_ENV_NUMA_MAP)
+            if self.tp_shard is not None:
+                # rank마다 pool이 하나씩 생긴다. thread 수(env는 머신 전체 값)를 rank 수로 나누고,
+                # rank마다 다른 node 하나에 둔다 — kt가 worker를 node 안의 core 번호에 고정하므로
+                # 같은 node에 두면 두 process가 같은 core를 쓴다.
+                if numa_map:
+                    raise PlanError(f"{_ENV_NUMA_MAP} cannot be combined with SGLANG_PRISM_TP_SHARD "
+                                    f"(the cold node is chosen per rank)")
+                rank, size = self.tp_shard
+                threads = max(1, threads // size)
+                numa_map = str(_tp_shard_cold_node(rank, size))
+                logger.info("[prism] TP shard rank %d/%d: cold pool = %d threads on NUMA node %s",
+                            rank, size, threads, numa_map)
             # cold GPU 읽기가 켜져 있으면 slab을 이 device에 host-register한다.
             gpu_view_device = (
                 torch.device(torch.cuda.current_device())
@@ -299,7 +336,17 @@ def is_tp_owner() -> bool:
     reduce(all-reduce / reduce-scatter)는 합이므로 결과가 같다. attention·shared expert·latent proj는
     평범한 TP로 GPU에 갈라진다. 이게 "GPU 2장에 dense, CPU에 expert"의 최소 형태다."""
     rank, size, _ = moe_tp_coords()
-    return size == 1 or rank == 0
+    return size == 1 or rank == 0 or tp_shard_coords() is not None
+
+
+def tp_shard_coords() -> Optional[tuple[int, int]]:
+    """MoE-TP shard가 켜져 있으면 (rank, size), 아니면 None. TP=1에서는 항상 None이다."""
+    from sglang.srt.environ import envs
+
+    rank, size, _ = moe_tp_coords()
+    if size > 1 and envs.SGLANG_PRISM_TP_SHARD.get():
+        return rank, size
+    return None
 
 
 def _get_runtime() -> _PrismRuntime:
@@ -324,7 +371,27 @@ def _get_runtime() -> _PrismRuntime:
             plan_path, plan.model_id,
             "none" if plan.sparsity is None else plan.sparsity.score,
         )
-        _RUNTIME = _PrismRuntime(plan, calib)
+        shard = tp_shard_coords()
+        inter_full = plan.dims.intermediate_size
+        if shard is not None:
+            # 이 rank의 plan·calib으로 바꾼다. 원본을 먼저 검증했으므로 여기서의 실패는 shard 조건
+            # (블록 정렬, intermediate 배수) 위반뿐이다.
+            from sglang.srt.layers.moe.prism import tp_shard
+            from sglang.srt.layers.moe.prism.kernels import gpu_store_format
+
+            block = gpu_store_format(plan.kernels.gpu_warm).tp_block
+            if block <= 0:
+                raise PlanError(
+                    f"SGLANG_PRISM_TP_SHARD: gpu_warm kernel '{plan.kernels.gpu_warm}' store "
+                    f"format does not support TP shard")
+            rank, size = shard
+            if calib is not None:
+                calib = tp_shard.shard_calib(calib, inter_full, rank, size, block)
+            plan = tp_shard.shard_plan(plan, rank, size, block)
+            validate_static(plan, calib_probe=None if calib is None else calib.probe())
+            logger.info("[prism] TP shard rank %d/%d: intermediate %d -> %d (block %d)",
+                        rank, size, inter_full, plan.dims.intermediate_size, block)
+        _RUNTIME = _PrismRuntime(plan, calib, tp_shard=shard, inter_full=inter_full)
     return _RUNTIME
 
 
@@ -408,10 +475,10 @@ class PrismMoEMethod(FusedMoEMethodBase):
                         self.layer_id, self.tp_rank, self.tp_size)
             return
         if (num_experts, hidden_size, inter_full) != (
-            dims.num_experts, dims.hidden_size, dims.intermediate_size
+            dims.num_experts, dims.hidden_size, runtime.inter_full
         ):
             raise PlanError(
-                f"plan dims {(dims.num_experts, dims.hidden_size, dims.intermediate_size)} "
+                f"plan dims {(dims.num_experts, dims.hidden_size, runtime.inter_full)} "
                 f"!= model dims {(num_experts, hidden_size, inter_full)} — "
                 f"plan이 다른 모델에 적용되고 있음"
             )
@@ -473,6 +540,9 @@ class PrismMoEMethod(FusedMoEMethodBase):
 
         _t0 = _time.perf_counter()
         full = runtime.fmt.take_full(layer)
+        if runtime.tp_shard is not None:
+            # 이 rank의 intermediate 행만 남긴다. 그 뒤는 intermediate가 1/size인 평범한 layer다.
+            full = runtime.fmt.tp_shard(full, runtime.inter_full, *runtime.tp_shard)
         _t1 = _time.perf_counter()
         # hot 밴드는 이 device에, warm pinned store는 그 GPU의 PCIe root와 같은
         # NUMA 노드에 상주한다 — 둘 다 로더의 입력이고 여기가 결정 지점이다

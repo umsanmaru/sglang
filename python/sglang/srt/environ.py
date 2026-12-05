@@ -304,6 +304,10 @@ class Envs:
     # Copy rank-local MoE slices into independent CPU storage before H2D when
     # they reference a larger mmap-backed checkpoint storage.
     SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D = EnvBool(False)
+    # Prism (SGLANG_PRISM_PLAN) under MoE-TP: split every routed expert along the
+    # intermediate axis across ranks instead of keeping all experts on rank 0, so
+    # each rank reads its share of warm rows over its own GPU's PCIe link.
+    SGLANG_PRISM_TP_SHARD = EnvBool(False)
     SGLANG_LOAD_SNAPSHOT_USE_ZMQ = EnvBool(False)
     SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN = EnvBool(False)
     HF_HUB_DISABLE_XET = EnvBool(False)

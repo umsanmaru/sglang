@@ -123,6 +123,14 @@ class StoreFormat:
     def proj_source(self, full: FullWeights, inter: int, proj: Proj) -> ProjSource:
         raise NotImplementedError
 
+    # MoE-TP shard(tp_shard.py)가 intermediate 축을 나누는 블록 크기 (k 단위). 0 = 이 포맷은 미지원.
+    tp_block: int = 0
+
+    def tp_shard(self, full: FullWeights, inter: int, rank: int, size: int) -> FullWeights:
+        """full weight에서 이 rank의 intermediate 행(tp_shard.local_rows)만 남긴다: w13은 N축(gate·up
+        각각), w2는 K축. 배율도 같은 행을 따라간다. 반환은 새 텐서다 (입력은 호출자가 놓는다)."""
+        raise NotImplementedError(f"{self.name} store does not support SGLANG_PRISM_TP_SHARD")
+
     # ── 로딩: 티어 스토어 ────────────────────────────────────────────────
     def check_index(self, ti: TierIndex, where: str) -> None:
         """티어 K-인덱스의 정렬 검증. 기본(bf16)은 index.validate_layer의 페어 검증으로 충분."""
@@ -199,6 +207,13 @@ class Bf16Format(StoreFormat):
 
     def proj_source(self, full, inter, proj):
         return ProjSource(w=_proj_view(full.w13, full.w2, inter, proj), scales=None)
+
+    tp_block = 32
+
+    def tp_shard(self, full, inter, rank, size):
+        rows = _tp_units(inter, 1, self.tp_block, rank, size)
+        return FullWeights(w13=_tp_select(full.w13, 1, torch.cat([rows, rows + inter])),
+                           w2=_tp_select(full.w2, 2, rows))
 
     def gather(self, src, ti, uniform_k, band_start):
         return _gather_rows(src.w, ti, uniform_k, band_start), None
@@ -401,6 +416,19 @@ class Mxfp4Format(StoreFormat):
     def proj_source(self, full, inter, proj):
         return ProjSource(w=_proj_view(full.w13, full.w2, inter, proj).view(torch.uint8),
                           scales=_proj_view(full.w13_scale, full.w2_scale, inter, proj))
+
+    tp_block = BLOCK_K
+
+    def tp_shard(self, full, inter, rank, size):
+        # w13·배율의 N축은 행 단위, w2 코드의 K축은 페어(2) 단위, w2 배율의 K축은 블록(32) 단위다.
+        B = self.tp_block
+        rows = _tp_units(inter, 1, B, rank, size)
+        n13 = torch.cat([rows, rows + inter])
+        return FullWeights(
+            w13=_tp_select(full.w13, 1, n13),
+            w2=_tp_select(full.w2, 2, _tp_units(inter, 2, B, rank, size)),
+            w13_scale=_tp_select(full.w13_scale, 1, n13),
+            w2_scale=_tp_select(full.w2_scale, 2, _tp_units(inter, self.BLOCK_K, B, rank, size)))
 
     def check_index(self, ti, where):
         """모든 expert의 인덱스가 32-블록 단위여야 한다: 길이 % 32 == 0, 오프셋 % 32 == 0,
@@ -778,6 +806,35 @@ def _expert_pool_map(fn, n: int) -> None:
     finally:
         if saved != 1:
             torch.set_num_threads(saved)
+
+
+def _tp_units(inter: int, unit: int, block: int, rank: int, size: int) -> torch.Tensor:
+    """이 rank가 갖는 intermediate 행을 `unit` 묶음 번호로 (int64, 오름차순).
+
+    intermediate를 `block`행 블록으로 자르고 블록 번호 % size == rank인 것을 갖는다 (tp_shard.py).
+    unit=1이면 행 번호, 2면 페어 번호, block이면 블록 번호다."""
+    if inter % (block * size) or block % unit:
+        raise PlanError(f"TP shard: intermediate {inter} is not a multiple of block {block} x tp {size} "
+                        f"(unit {unit})")
+    per = block // unit
+    # device 명시: 호출 지점이 기본 device가 GPU인 문맥(모델 생성) 안일 수 있다 (tp_shard.local_rows 참조).
+    blocks = torch.arange(rank, inter // block, size, dtype=torch.int64, device="cpu")
+    return (blocks[:, None] * per
+            + torch.arange(per, dtype=torch.int64, device="cpu")[None, :]).reshape(-1)
+
+
+def _tp_select(src: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
+    """[E, …] 소스의 `dim`축에서 index만 남긴 새 텐서. expert 루프를 pool로 돈다 (K3 층당 ~7 GB 복사)."""
+    shape = list(src.shape)
+    shape[dim] = int(index.numel())
+    out = torch.empty(shape, dtype=src.dtype, device=src.device)
+    index = index.to(src.device)
+
+    def _one(e: int) -> None:
+        out[e].copy_(src[e].index_select(dim - 1, index))
+
+    _expert_pool_map(_one, shape[0])
+    return out
 
 
 def _cold_flat_rows(src: torch.Tensor, ti: TierIndex, real_rows, tile: int, *, pad_value=0, div: int = 1):
