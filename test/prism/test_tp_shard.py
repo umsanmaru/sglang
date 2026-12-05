@@ -236,6 +236,18 @@ def test_cold_node_falls_back_to_rank_when_gpus_share_a_node():
     assert [T.cold_node_for_rank(r, 2, 2, None) for r in range(2)] == [0, 1]
 
 
-def test_more_ranks_than_nodes_is_rejected():
+def test_more_ranks_than_nodes_get_distinct_slots():
+    # GPU 0,1 → node 0, GPU 4,5 → node 1: 같은 node의 rank는 slot 0, 1
+    got = [T.cold_placement_for_rank(r, 4, 2, [0, 0, 1, 1]) for r in range(4)]
+    assert got == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    got = [T.cold_placement_for_rank(r, 4, 2, [1, 0, 1, 0]) for r in range(4)]
+    assert got == [(1, 0), (0, 0), (1, 1), (0, 1)]
+    # GPU가 한 node에 몰려 있으면 rank 번호로 고르게 나눈다
+    got = [T.cold_placement_for_rank(r, 4, 2, [0, 0, 0, 0]) for r in range(4)]
+    assert got == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert len(set(got)) == 4
+
+
+def test_rank_count_not_multiple_of_nodes_is_rejected():
     with pytest.raises(NotImplementedError):
-        T.cold_node_for_rank(0, 4, 2, [0, 0, 1, 1])
+        T.cold_placement_for_rank(0, 3, 2, None)

@@ -92,10 +92,10 @@ def _load_threads() -> int:
     return max(1, int(os.environ.get(_ENV_LOAD_THREADS, str(default))))
 
 
-def _tp_shard_cold_node(rank: int, size: int) -> int:
-    """TP shard에서 이 rank의 cold pool이 쓸 NUMA node (tp_shard.cold_node_for_rank)."""
+def _tp_shard_cold_placement(rank: int, size: int) -> tuple[int, int]:
+    """TP shard에서 이 rank의 cold pool 자리 (node, slot) (tp_shard.cold_placement_for_rank)."""
     from sglang.srt.layers.moe.prism.numa import gpu_numa_node, numa_node_count
-    from sglang.srt.layers.moe.prism.tp_shard import cold_node_for_rank
+    from sglang.srt.layers.moe.prism.tp_shard import cold_placement_for_rank
 
     gpu_nodes = None
     try:
@@ -105,7 +105,7 @@ def _tp_shard_cold_node(rank: int, size: int) -> int:
             gpu_nodes = [gpu_numa_node(base + r) for r in range(size)]
     except Exception:
         gpu_nodes = None
-    return cold_node_for_rank(rank, size, numa_node_count(), gpu_nodes)
+    return cold_placement_for_rank(rank, size, numa_node_count(), gpu_nodes)
 
 
 def _hybrid_local_node(device) -> int:
@@ -275,9 +275,14 @@ class _PrismRuntime:
                                     f"(the cold node is chosen per rank)")
                 rank, size = self.tp_shard
                 threads = max(1, threads // size)
-                numa_map = str(_tp_shard_cold_node(rank, size))
-                logger.info("[prism] TP shard rank %d/%d: cold pool = %d threads on NUMA node %s",
-                            rank, size, threads, numa_map)
+                node, slot = _tp_shard_cold_placement(rank, size)
+                numa_map = str(node)
+                # 같은 node의 다른 rank와 core가 겹치지 않게 시작 core를 민다 (kt worker_pool.cpp가 pool 생성
+                # 시점에 읽는다). slot 0이면 0이라 rank 수 ≤ node 수인 기존 배치는 그대로다.
+                os.environ["KT_CPU_CORE_OFFSET"] = str(slot * threads)
+                logger.info("[prism] TP shard rank %d/%d: cold pool = %d threads on NUMA node %s "
+                            "(cores %d-%d of the node)",
+                            rank, size, threads, numa_map, slot * threads, slot * threads + threads - 1)
             # cold GPU 읽기가 켜져 있으면 slab을 이 device에 host-register한다.
             gpu_view_device = (
                 torch.device(torch.cuda.current_device())

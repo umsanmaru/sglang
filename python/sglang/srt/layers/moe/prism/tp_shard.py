@@ -25,9 +25,10 @@ sparsity: gate/up의 마스크는 K=hidden 축이고 점수 재료(열 노름)�
 각 페어의 생사는 나누기 전과 같다.
 
 cold의 NUMA shard는 **rank당 한 node**로 다시 쓴다: kt는 worker를 node 안의 core 번호에 고정하므로
-(worker_pool.cpp) 두 process가 같은 node에 pool을 만들면 같은 core를 겹쳐 쓴다. rank마다 다른
-node를 주는 것은 조립 지점(method.py)의 몫이고, 여기서는 plan의 shard 테이블을 node 한 칸짜리로
-바꾼다.
+(worker_pool.cpp) 두 process가 같은 node에 pool을 만들면 같은 core를 겹쳐 쓴다. rank 수가 node 수보다
+많으면 같은 node의 rank들이 서로 다른 core 구간을 쓴다 (cold_placement_for_rank의 slot, kt의
+KT_CPU_CORE_OFFSET). rank마다 자리를 주는 것은 조립 지점(method.py)의 몫이고, 여기서는 plan의 shard
+테이블을 node 한 칸짜리로 바꾼다.
 """
 
 from __future__ import annotations
@@ -131,17 +132,32 @@ def shard_calib(calib, inter: int, rank: int, size: int, block: int):
     return CalibTables(tables)
 
 
-def cold_node_for_rank(rank: int, size: int, num_nodes: int, gpu_nodes: Optional[list]) -> int:
-    """rank의 cold pool이 쓸 NUMA node. rank마다 달라야 한다 (core 고정이 겹치지 않게).
+def cold_placement_for_rank(rank: int, size: int, num_nodes: int,
+                            gpu_nodes: Optional[list]) -> tuple[int, int]:
+    """rank의 cold pool 자리: (NUMA node, 그 node 안의 slot). slot은 같은 node를 쓰는 rank 중 몇 번째인가다.
 
-    GPU들이 서로 다른 node에 붙어 있으면 그 node를 쓴다 — warm과 cold가 GPU 옆에 함께 놓이고,
-    prefill의 cold GPU 읽기가 socket을 건너지 않는다. 아니면 rank 번호를 node로 쓴다."""
-    if size > num_nodes:
+    kt는 worker를 node 안의 core 번호에 고정한다. 같은 node에 pool을 만드는 rank가 둘 이상이면 각자
+    slot × (rank당 thread 수)만큼 시작 core를 밀어야 겹치지 않는다 (kt의 KT_CPU_CORE_OFFSET, 조립 지점은
+    method.py). rank 수 ≤ node 수이면 slot은 항상 0이다.
+
+    GPU가 붙은 node를 따른다 — warm과 cold가 GPU 옆에 놓이고 prefill의 cold GPU 읽기가 socket을 건너지
+    않는다. node마다 rank가 같은 수(size / num_nodes)일 때만 그렇게 하고, 아니면 rank 번호로 고르게 나눈다."""
+    if size <= num_nodes:
+        if gpu_nodes is not None and len(gpu_nodes) == size and len(set(gpu_nodes)) == size \
+                and all(0 <= n < num_nodes for n in gpu_nodes):
+            return int(gpu_nodes[rank]), 0
+        return rank, 0
+    if size % num_nodes:
         raise NotImplementedError(
-            f"SGLANG_PRISM_TP_SHARD: tp size {size} > NUMA nodes {num_nodes} — kt pins each worker to a "
-            f"core index inside its node, so two ranks on one node would share cores. Needs a core "
-            f"offset in kt WorkerPoolConfig first.")
-    if gpu_nodes is not None and len(gpu_nodes) == size and len(set(gpu_nodes)) == size \
-            and all(0 <= n < num_nodes for n in gpu_nodes):
-        return int(gpu_nodes[rank])
-    return rank
+            f"SGLANG_PRISM_TP_SHARD: tp size {size} is not a multiple of NUMA nodes {num_nodes}")
+    per = size // num_nodes
+    if gpu_nodes is not None and len(gpu_nodes) == size and all(0 <= n < num_nodes for n in gpu_nodes) \
+            and all(gpu_nodes.count(n) == per for n in range(num_nodes)):
+        node = int(gpu_nodes[rank])
+        return node, sum(1 for r in range(rank) if gpu_nodes[r] == node)
+    return rank // per, rank % per
+
+
+def cold_node_for_rank(rank: int, size: int, num_nodes: int, gpu_nodes: Optional[list]) -> int:
+    """rank의 cold pool이 쓸 NUMA node (cold_placement_for_rank의 node)."""
+    return cold_placement_for_rank(rank, size, num_nodes, gpu_nodes)[0]
