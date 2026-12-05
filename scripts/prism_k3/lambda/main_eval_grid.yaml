@@ -1,0 +1,7 @@
+# Lambda K3 lane (2026-12-05). attach mode: the server is started by ~/k3/run_real.sh
+defaults:
+  startup_timeout_s: 60
+  shutdown_grace_s: 5
+  health_path: /v1/models
+engines:
+  k3-tps-split-car: {base_url: "http://127.0.0.1:30113"}
