@@ -2,7 +2,7 @@
 # decode main eval (kimi_decode_eval_settings.md 1~5절) — Lambda용. usage: run_main_eval.sh <lane> <smoke|measure|all>
 set -uo pipefail
 cd ~/k3/prism-eval; source ~/miniconda3/etc/profile.d/conda.sh; conda activate prism-k3
-LANE=$1; WHAT=${2:-all}; URL=http://127.0.0.1:30113; STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+LANE=$1; WHAT=${2:-all}; URL=http://127.0.0.1:${PORT:-30113}; STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUT=results/$LANE; mkdir -p $OUT/conditions runs/logs
 COMMON=(--config configs/grid.yaml --engines "$LANE" --concurrency 1 --warmup 0 --save-records --no-progress --trace
         --skip-decode-tokens 25 --extra-body-json '{"stream_options":{"continuous_usage_stats":true}}')

@@ -5,3 +5,5 @@ defaults:
   health_path: /v1/models
 engines:
   k3-tps-split-car: {base_url: "http://127.0.0.1:30113"}
+  llamacpp-k3-q8xl-4gpu: {base_url: "http://127.0.0.1:30114"}
+  k3-gpu0-expertwise-hot8p5: {base_url: "http://127.0.0.1:30113"}

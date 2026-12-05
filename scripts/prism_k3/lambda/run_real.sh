@@ -11,6 +11,6 @@ MEMPID=$!
 # TP_SHARD=1: expert를 rank마다 절반씩 나눈다 (warm을 GPU 두 장의 PCIe로 읽는다). THREADS는 머신 전체 값이고
 # rank 수로 나뉜다. 이때는 rank 0·1이 모두 checkpoint 전체를 읽는다.
 # page cache는 prefetch_window.sh가 읽는 위치 앞 일부만 채운다 (전체를 미리 읽으면 RAM이 차 THP 할당이 실패한다)
-SGLANG_PRISM_STREAM_REGISTER=${STREAM:-1} SGLANG_PRISM_TP_SHARD=${TP_SHARD:-0} TP=2 MEM_FRAC=${MEM_FRAC:-0.90} SGLANG_PRISM_CPUINFER_THREADS=${THREADS:-94} MODEL=$CKPT \
-  K3_NUMACTL=${K3_NUMACTL:---interleave=all} $K3/run_k3_h100.sh $PLAN 30113 2>&1 | tee k3_full_$TAG.log
+SGLANG_PRISM_STREAM_REGISTER=${STREAM:-1} SGLANG_PRISM_TP_SHARD=${TP_SHARD:-0} TP=${TP:-2} MEM_FRAC=${MEM_FRAC:-0.90} SGLANG_PRISM_CPUINFER_THREADS=${THREADS:-94} MODEL=$CKPT \
+  K3_NUMACTL=${K3_NUMACTL:---interleave=all} $K3/run_k3_h100.sh $PLAN 30113 ${EXTRA_ARGS:-} 2>&1 | tee k3_full_$TAG.log
 kill $MEMPID

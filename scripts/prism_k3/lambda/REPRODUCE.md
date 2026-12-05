@@ -114,8 +114,10 @@ tmux new-session -d -s k3real "TP_SHARD=1 THREADS=102 MEM_FRAC=0.97 K3_NUMACTL=-
 - rank 0·1이 모두 checkpoint 전체를 읽는다. page cache는 공유되므로 `prefetch_window.sh`는 그대로 쓴다.
 - node당 메모리는 warm 절반 + cold 절반으로 균형이 맞으므로 원본 plan도 interleave로 올라갈 것으로 본다
   (추정). 5절의 외삽 확인은 두 node 모두에 대해 한다.
-- GPU 4장(TP=4)은 아직 안 된다: NUMA node가 2개면 startup에서 `NotImplementedError`로 멈춘다
-  (kt worker의 core 고정이 겹친다 — kt에 core offset이 먼저 필요하다).
+- GPU 4장(TP=4): kt에 `results/2026-12-05-lambda-h100/kt_core_offset.patch`를 적용하고 다시 build해야 한다
+  (같은 node의 두 rank가 core를 겹쳐 쓰지 않게 `KT_CPU_CORE_OFFSET`을 받는다). 실행은
+  `CUDA_VISIBLE_DEVICES=0,1,4,5 TP=4 TP_SHARD=1 ...`. planner plan exp172gb_v6/160gb_v6는 GPU에 안 들어간다
+  (결과 README 4절).
 - 측정 전에 출력이 기존 방식과 같은지 본다 (같은 prompt, temperature 0, 6절의 문장 두 개).
 
 ## 6. 측정

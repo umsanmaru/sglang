@@ -1,0 +1,47 @@
+diff --git a/kt-kernel/cpu_backend/worker_pool.cpp b/kt-kernel/cpu_backend/worker_pool.cpp
+index fc545bc..22291b6 100644
+--- a/kt-kernel/cpu_backend/worker_pool.cpp
++++ b/kt-kernel/cpu_backend/worker_pool.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ /**
+  * @Description  :
+  * @Author       : chenht2022
+@@ -294,6 +295,18 @@ void NumaJobDistributor::init(std::vector<int> numa_ids) {
+   ready_bar->arrive_and_wait();
+ }
+ 
++
++// 이 process의 cold pool이 node 안에서 쓰기 시작할 core 번호 (환경 변수 KT_CPU_CORE_OFFSET, 기본 0).
++// worker는 node 안의 core 번호(0부터)에 고정되므로, 같은 node에 pool을 만드는 process가 둘 이상이면
++// (예: sglang MoE-TP shard에서 rank 수 > NUMA node 수) 각자 다른 offset을 줘야 core가 겹치지 않는다.
++// 모든 node에 같은 값을 더한다. 0이면 기존 동작 그대로다.
++static int kt_core_offset() {
++  const char* v = std::getenv("KT_CPU_CORE_OFFSET");
++  if (v == nullptr || *v == '\0') return 0;
++  int n = std::atoi(v);
++  return n > 0 ? n : 0;
++}
++
+ void NumaJobDistributor::init(std::vector<int> numa_ids, std::vector<int> thread_count) {
+   hwloc_topology_t topology;
+   hwloc_obj_t numa_obj, core_obj;
+@@ -318,7 +331,7 @@ void NumaJobDistributor::init(std::vector<int> numa_ids, std::vector<int> thread
+   // 조용히 생략된다. 바인딩 실패는 결과를 바꾸지 않고 느리게만 만들므로
+   // (스레드가 원격 소켓에 앉아 데이터를 링크 건너 읽는다) 어떤 테스트도
+   // 잡아주지 않고, 값이 매번 달라져 성능이 실행마다 추첨이 된다.
+-  std::vector<int> numa_threads_count(max_node_id(numa_ids) + 1, 0);
++  std::vector<int> numa_threads_count(max_node_id(numa_ids) + 1, kt_core_offset());
+   for (int i = 0; i < numa_count; i++) {
+     workers[i] = std::thread(&NumaJobDistributor::worker_thread, this, i);
+     auto this_numa = numa_ids[i];
+@@ -463,7 +476,8 @@ void WorkerPool::init(WorkerPoolConfig config) {
+     numa_worker_pools.push_back(nullptr);
+   }
+   // 노드 id로 인덱싱한다 — 크기는 subpool 수가 아니라 노드 수다 (위 주석 참조).
+-  std::vector<int> numa_threads_count(max_node_id(config.subpool_numa_map) + 1, 0);
++  std::vector<int> numa_threads_count(max_node_id(config.subpool_numa_map) + 1, kt_core_offset());
++  if (kt_core_offset() > 0) printf("WorkerPool core offset %d (KT_CPU_CORE_OFFSET)\n", kt_core_offset());
+   for (int i = 0; i < config.subpool_count; i++) {
+     auto this_numa = config.subpool_numa_map[i];
+     auto this_thread_count = config.subpool_thread_count[i];
